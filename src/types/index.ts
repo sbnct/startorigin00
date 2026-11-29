@@ -12,6 +12,8 @@ export interface Profile {
   bio: string;
   avatar_url: string;
   is_verified?: boolean;
+  banned_until?: string | null;
+  ban_reason?: string | null;
   created_at: string;
 }
 

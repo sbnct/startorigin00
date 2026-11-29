@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Ban } from 'lucide-react';
 import type { Session } from '@supabase/supabase-js';
 import { supabase } from './lib/supabase';
 import { CinemaPhoto, NavTab, Profile } from './types';
@@ -18,6 +19,17 @@ import { AdminView } from './components/AdminView';
 import { LandingView } from './components/LandingView';
 import { syncAndNotifyAchievements } from './lib/achievements';
 import { fetchUnreadNotificationsCount } from './lib/notifications';
+
+function isProfileBanned(profile: Profile | null): boolean {
+  if (!profile?.banned_until) return false;
+  const ts = new Date(profile.banned_until).getTime();
+  return Number.isFinite(ts) && ts > Date.now();
+}
+
+function isPermanentBanDate(bannedUntil: string): boolean {
+  const ts = new Date(bannedUntil).getTime();
+  return Number.isFinite(ts) && ts > Date.now() + 50 * 365 * 24 * 3600_000;
+}
 
 interface ErrorBoundaryState {
   hasError: boolean;
@@ -394,6 +406,61 @@ function AppContent() {
 
   if (!authReady) {
     return <div className="min-h-screen bg-white" />;
+  }
+
+  if (session?.user && isProfileBanned(currentUserProfile) && currentUserProfile?.banned_until) {
+    const bannedUntil = currentUserProfile.banned_until;
+    const permanent = isPermanentBanDate(bannedUntil);
+    const formattedUntil = new Date(bannedUntil).toLocaleString(undefined, {
+      dateStyle: 'medium',
+      timeStyle: 'short',
+    });
+
+    return (
+      <div className="min-h-screen bg-white text-[#0A0A0A] flex items-center justify-center px-4 py-12">
+        <div className="w-full max-w-md bg-white border border-black/[0.08] rounded-3xl p-6 sm:p-8 shadow-sm text-center space-y-5">
+          <div className="w-12 h-12 rounded-2xl bg-red-50 border border-red-200 text-red-600 flex items-center justify-center mx-auto">
+            <Ban className="w-5 h-5" strokeWidth={1.75} />
+          </div>
+
+          <div className="space-y-1.5">
+            <h1 className="text-xl font-semibold tracking-tight text-[#0A0A0A]">
+              Account Suspended
+            </h1>
+            <p className="text-xs text-[#737373]">
+              {permanent
+                ? 'This account has been suspended permanently.'
+                : `This account is suspended until ${formattedUntil}.`}
+            </p>
+          </div>
+
+          {currentUserProfile.ban_reason && (
+            <div className="p-3.5 rounded-2xl bg-[#F5F5F7] border border-black/[0.06] text-xs text-[#0A0A0A] text-left">
+              <span className="font-medium">Reason: </span>
+              <span>{currentUserProfile.ban_reason}</span>
+            </div>
+          )}
+
+          <div className="flex flex-col sm:flex-row gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => loadCurrentProfile(session)}
+              className="flex-1 min-h-[42px] px-4 py-2 rounded-xl bg-[#F5F5F7] hover:bg-black/[0.08] text-xs font-medium text-[#0A0A0A] transition-colors"
+            >
+              Refresh Status
+            </button>
+            <button
+              type="button"
+              onClick={handleSignOut}
+              className="flex-1 min-h-[42px] px-4 py-2 rounded-xl bg-[#0A0A0A] hover:bg-black/85 text-white text-xs font-medium transition-colors"
+            >
+              Sign Out
+            </button>
+          </div>
+        </div>
+        <OfflineIndicator />
+      </div>
+    );
   }
 
   const showLanding =

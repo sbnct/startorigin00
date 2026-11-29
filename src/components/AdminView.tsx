@@ -1,25 +1,72 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
+  Ban,
+  CheckCircle2,
+  Clock,
   Lock,
   LogOut,
   RefreshCw,
   Search,
   Shield,
   Trash2,
+  Users,
   X,
 } from 'lucide-react';
-import { CinemaPhoto, PhotoWithAuthor } from '../types';
+import { CinemaPhoto, PhotoWithAuthor, Profile } from '../types';
 import { formatDate, getInitials } from '../lib/utils';
 import { ResilientImage } from './ResilientImage';
 import { VerifiedBadge } from './VerifiedBadge';
+import { SlidingTabs } from './SlidingTabs';
+import { ModalPortal } from './ModalPortal';
 
 interface AdminViewProps {
   onExitAdmin: () => void;
   onOpenCinema: (photo: CinemaPhoto) => void;
 }
 
+type AdminTab = 'posts' | 'users';
+type UserFilter = 'all' | 'banned';
+type BanPreset = '1h' | '24h' | '72h' | '168h' | '720h' | 'permanent' | 'custom';
+type CustomUnit = 'hours' | 'days';
+type BanTargetUser = Pick<
+  Profile,
+  'id' | 'name' | 'username' | 'avatar_url' | 'is_verified'
+> &
+  Partial<Pick<Profile, 'banned_until' | 'ban_reason'>>;
+
 const ADMIN_TOKEN_STORAGE_KEY = 'startorigin_admin_token';
+
+const BAN_PRESET_OPTIONS: { id: BanPreset; label: string; hours?: number }[] = [
+  { id: '1h', label: '1 Hour', hours: 1 },
+  { id: '24h', label: '24 Hours', hours: 24 },
+  { id: '72h', label: '3 Days', hours: 72 },
+  { id: '168h', label: '7 Days', hours: 168 },
+  { id: '720h', label: '30 Days', hours: 720 },
+  { id: 'permanent', label: 'Permanent' },
+  { id: 'custom', label: 'Custom' },
+];
+
+function isBanActive(bannedUntil?: string | null): boolean {
+  if (!bannedUntil) return false;
+  const ts = new Date(bannedUntil).getTime();
+  return Number.isFinite(ts) && ts > Date.now();
+}
+
+function isPermanentBan(bannedUntil?: string | null): boolean {
+  if (!bannedUntil) return false;
+  const ts = new Date(bannedUntil).getTime();
+  return Number.isFinite(ts) && ts > Date.now() + 50 * 365 * 24 * 3600_000;
+}
+
+function formatBanExpiry(bannedUntil: string): string {
+  const date = new Date(bannedUntil);
+  if (Number.isNaN(date.getTime())) return bannedUntil;
+  return date.toLocaleString(undefined, {
+    dateStyle: 'medium',
+    timeStyle: 'short',
+  });
+}
 
 async function readJsonSafe(res: Response): Promise<Record<string, any>> {
   const text = await res.text();
@@ -48,13 +95,24 @@ export const AdminView: React.FC<AdminViewProps> = ({
   const [authError, setAuthError] = useState<string | null>(null);
   const [authLoading, setAuthLoading] = useState(false);
 
+  const [adminTab, setAdminTab] = useState<AdminTab>('posts');
   const [photos, setPhotos] = useState<PhotoWithAuthor[]>([]);
+  const [users, setUsers] = useState<Profile[]>([]);
   const [loadingPhotos, setLoadingPhotos] = useState(false);
+  const [loadingUsers, setLoadingUsers] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState('');
+  const [userFilter, setUserFilter] = useState<UserFilter>('all');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
+  const [banModalUser, setBanModalUser] = useState<BanTargetUser | null>(null);
+  const [banPreset, setBanPreset] = useState<BanPreset>('24h');
+  const [customValue, setCustomValue] = useState('12');
+  const [customUnit, setCustomUnit] = useState<CustomUnit>('hours');
+  const [banReason, setBanReason] = useState('');
+  const [banBusyId, setBanBusyId] = useState<string | null>(null);
 
   const clearToken = useCallback(() => {
     setToken(null);
@@ -93,11 +151,54 @@ export const AdminView: React.FC<AdminViewProps> = ({
     }
   }, [token, clearToken]);
 
+  const loadUsers = useCallback(async () => {
+    if (!token) return;
+    setLoadingUsers(true);
+    try {
+      const res = await fetch('/api/admin/users', {
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      });
+      if (res.status === 401) {
+        clearToken();
+        setAuthError('Session expired. Enter admin password again.');
+        return;
+      }
+      const data = await readJsonSafe(res);
+      if (!res.ok) {
+        setError((prev) => prev || data.error || `Failed to load users (HTTP ${res.status}).`);
+        return;
+      }
+      setUsers((data.users as Profile[]) || []);
+    } catch {
+      setError((prev) => prev || 'Network error while loading users.');
+    } finally {
+      setLoadingUsers(false);
+    }
+  }, [token, clearToken]);
+
+  const refreshAll = useCallback(() => {
+    loadPhotos();
+    loadUsers();
+  }, [loadPhotos, loadUsers]);
+
   useEffect(() => {
     if (token) {
-      loadPhotos();
+      refreshAll();
     }
-  }, [token, loadPhotos]);
+  }, [token, refreshAll]);
+
+  useEffect(() => {
+    if (!banModalUser) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !banBusyId) {
+        setBanModalUser(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [banModalUser, banBusyId]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -165,6 +266,146 @@ export const AdminView: React.FC<AdminViewProps> = ({
     }
   };
 
+  const openBanModal = (targetUser: BanTargetUser) => {
+    const existing: BanTargetUser = users.find((u) => u.id === targetUser.id) || targetUser;
+    setBanModalUser(existing);
+    setBanPreset(isPermanentBan(existing.banned_until) ? 'permanent' : '24h');
+    setCustomValue('12');
+    setCustomUnit('hours');
+    setBanReason(existing.ban_reason || '');
+    setError(null);
+  };
+
+  const syncUpdatedUser = (updatedUser: Profile) => {
+    setUsers((prev) => {
+      const exists = prev.some((u) => u.id === updatedUser.id);
+      if (!exists) return [updatedUser, ...prev];
+      return prev.map((u) => (u.id === updatedUser.id ? updatedUser : u));
+    });
+    setPhotos((prev) =>
+      prev.map((p) =>
+        p.profiles && p.profiles.id === updatedUser.id
+          ? { ...p, profiles: { ...p.profiles, ...updatedUser } }
+          : p
+      )
+    );
+  };
+
+  const handleApplyBan = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!token || !banModalUser) return;
+
+    const permanent = banPreset === 'permanent';
+    let durationHours = 24;
+
+    if (!permanent) {
+      if (banPreset === 'custom') {
+        const numeric = Number(customValue);
+        if (!Number.isFinite(numeric) || numeric <= 0) {
+          setError('Enter a valid custom duration.');
+          return;
+        }
+        durationHours = customUnit === 'days' ? numeric * 24 : numeric;
+      } else {
+        durationHours =
+          BAN_PRESET_OPTIONS.find((opt) => opt.id === banPreset)?.hours || 24;
+      }
+    }
+
+    setBanBusyId(banModalUser.id);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await fetch('/api/admin/users', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          userId: banModalUser.id,
+          permanent,
+          durationHours: permanent ? undefined : durationHours,
+          reason: banReason.trim(),
+        }),
+      });
+      if (res.status === 401) {
+        clearToken();
+        return;
+      }
+      const data = await readJsonSafe(res);
+      if (!res.ok || !data.user) {
+        setError(data.error || `Failed to ban user (HTTP ${res.status}).`);
+        return;
+      }
+
+      const updated = data.user as Profile;
+      syncUpdatedUser(updated);
+      setBanModalUser(null);
+      setNotice(
+        permanent
+          ? `Permanently banned @${updated.username}.`
+          : `Banned @${updated.username} until ${formatBanExpiry(updated.banned_until || '')}.`
+      );
+    } catch {
+      setError('Network error while updating ban.');
+    } finally {
+      setBanBusyId(null);
+    }
+  };
+
+  const handleUnbanUser = async (targetUser: BanTargetUser) => {
+    if (!token) return;
+    setBanBusyId(targetUser.id);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await fetch('/api/admin/users', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          userId: targetUser.id,
+          unban: true,
+        }),
+      });
+      if (res.status === 401) {
+        clearToken();
+        return;
+      }
+      const data = await readJsonSafe(res);
+      if (!res.ok || !data.user) {
+        setError(data.error || `Failed to unban user (HTTP ${res.status}).`);
+        return;
+      }
+      const updated = data.user as Profile;
+      syncUpdatedUser(updated);
+      if (banModalUser?.id === updated.id) {
+        setBanModalUser(null);
+      }
+      setNotice(`Unbanned @${updated.username}.`);
+    } catch {
+      setError('Network error while unbanning user.');
+    } finally {
+      setBanBusyId(null);
+    }
+  };
+
+  const userMap = useMemo(() => {
+    const map = new Map<string, Profile>();
+    for (const u of users) {
+      map.set(u.id, u);
+    }
+    return map;
+  }, [users]);
+
+  const bannedUsersCount = useMemo(
+    () => users.filter((u) => isBanActive(u.banned_until)).length,
+    [users]
+  );
+
   const filteredPhotos = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return photos;
@@ -175,6 +416,21 @@ export const AdminView: React.FC<AdminViewProps> = ({
       return titleMatch || userMatch || nameMatch;
     });
   }, [photos, query]);
+
+  const filteredUsers = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return users.filter((u) => {
+      if (userFilter === 'banned' && !isBanActive(u.banned_until)) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        u.name.toLowerCase().includes(q) ||
+        u.username.toLowerCase().includes(q) ||
+        (u.email || '').toLowerCase().includes(q)
+      );
+    });
+  }, [users, userFilter, query]);
 
   if (!token) {
     return (
@@ -251,7 +507,9 @@ export const AdminView: React.FC<AdminViewProps> = ({
                 Admin Panel
               </h1>
               <p className="text-xs text-[#737373] tabular-nums">
-                {photos.length} total {photos.length === 1 ? 'post' : 'posts'}
+                {photos.length} {photos.length === 1 ? 'post' : 'posts'} · {users.length}{' '}
+                {users.length === 1 ? 'user' : 'users'}
+                {bannedUsersCount > 0 ? ` · ${bannedUsersCount} banned` : ''}
               </p>
             </div>
           </div>
@@ -259,12 +517,12 @@ export const AdminView: React.FC<AdminViewProps> = ({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={loadPhotos}
-              aria-label="Refresh posts"
+              onClick={refreshAll}
+              aria-label="Refresh moderation data"
               className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl bg-[#F5F5F7] hover:bg-black/[0.08] transition-colors"
             >
               <RefreshCw
-                className={`w-4 h-4 ${loadingPhotos ? 'animate-spin' : ''}`}
+                className={`w-4 h-4 ${loadingPhotos || loadingUsers ? 'animate-spin' : ''}`}
                 strokeWidth={1.75}
               />
             </button>
@@ -289,8 +547,42 @@ export const AdminView: React.FC<AdminViewProps> = ({
           </div>
         </div>
 
+        {/* Navigation tabs + user filter */}
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mt-6">
+          <SlidingTabs
+            value={adminTab}
+            onChange={(next) => {
+              setAdminTab(next);
+              setQuery('');
+            }}
+            items={[
+              { id: 'posts', label: `Posts (${photos.length})` },
+              {
+                id: 'users',
+                label: (
+                  <span className="inline-flex items-center gap-1.5">
+                    <Users className="w-3.5 h-3.5" />
+                    <span>Users ({users.length})</span>
+                  </span>
+                ),
+              },
+            ]}
+          />
+
+          {adminTab === 'users' && (
+            <SlidingTabs
+              value={userFilter}
+              onChange={setUserFilter}
+              items={[
+                { id: 'all', label: 'All' },
+                { id: 'banned', label: `Banned (${bannedUsersCount})` },
+              ]}
+            />
+          )}
+        </div>
+
         {/* Search */}
-        <div className="relative my-6">
+        <div className="relative my-5">
           <Search
             className="w-4 h-4 text-[#737373] absolute left-4 top-1/2 -translate-y-1/2 pointer-events-none"
             strokeWidth={1.75}
@@ -299,7 +591,11 @@ export const AdminView: React.FC<AdminViewProps> = ({
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Filter posts by title or @username..."
+            placeholder={
+              adminTab === 'posts'
+                ? 'Filter posts by title or @username...'
+                : 'Filter users by name, @username, or email...'
+            }
             className="w-full min-h-[44px] pl-11 pr-10 py-2.5 rounded-2xl bg-[#F5F5F7] border border-transparent focus:bg-white focus:border-[#0A0A0A] outline-none text-base md:text-sm transition-colors"
           />
           {query && (
@@ -326,130 +622,408 @@ export const AdminView: React.FC<AdminViewProps> = ({
           </div>
         )}
 
-        {loadingPhotos && photos.length === 0 ? (
-          <div className="space-y-3 animate-pulse">
-            {[1, 2, 3, 4].map((i) => (
-              <div key={i} className="h-20 rounded-2xl bg-[#F5F5F7]" />
-            ))}
-          </div>
-        ) : filteredPhotos.length === 0 ? (
-          <div className="py-16 text-center rounded-3xl border border-black/[0.06] bg-[#FAFAFA]">
-            <p className="text-xs text-[#737373]">No posts found.</p>
-          </div>
-        ) : (
-          <div className="divide-y divide-black/[0.06] border border-black/[0.08] rounded-3xl bg-white overflow-hidden">
-            {filteredPhotos.map((photo) => {
-              const author = photo.profiles;
-              const isConfirming = confirmDeleteId === photo.id;
-              const isDeleting = deletingId === photo.id;
+        <div key={adminTab} className="animate-tab-panel">
+          {adminTab === 'posts' ? (
+            loadingPhotos && photos.length === 0 ? (
+              <div className="space-y-3 animate-pulse">
+                {[1, 2, 3, 4].map((i) => (
+                  <div key={i} className="h-20 rounded-2xl bg-[#F5F5F7]" />
+                ))}
+              </div>
+            ) : filteredPhotos.length === 0 ? (
+              <div className="py-16 text-center rounded-3xl border border-black/[0.06] bg-[#FAFAFA]">
+                <p className="text-xs text-[#737373]">No posts found.</p>
+              </div>
+            ) : (
+              <div className="divide-y divide-black/[0.06] border border-black/[0.08] rounded-3xl bg-white overflow-hidden">
+                {filteredPhotos.map((photo) => {
+                  const author: BanTargetUser | undefined = photo.profiles
+                    ? userMap.get(photo.profiles.id) || photo.profiles
+                    : undefined;
+                  const authorBanned = author ? isBanActive(author.banned_until) : false;
+                  const isConfirming = confirmDeleteId === photo.id;
+                  const isDeleting = deletingId === photo.id;
 
-              return (
-                <div
-                  key={photo.id}
-                  className="p-4 sm:px-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
-                >
-                  <div className="flex items-center gap-3.5 min-w-0">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onOpenCinema({
-                          id: photo.id,
-                          title: photo.title,
-                          image_url: photo.image_url,
-                          subtitle: author
-                            ? `${author.name} · @${author.username}`
-                            : undefined,
-                        })
-                      }
-                      className="shrink-0 rounded-xl overflow-hidden focus-visible:outline-2 focus-visible:outline-black"
+                  return (
+                    <div
+                      key={photo.id}
+                      className="p-4 sm:px-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
                     >
-                      <ResilientImage
-                        src={photo.image_url}
-                        alt={photo.title}
-                        containerClassName="w-16 h-16 rounded-xl border border-black/[0.08]"
-                        className="w-full h-full object-cover"
-                      />
-                    </button>
+                      <div className="flex items-center gap-3.5 min-w-0">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onOpenCinema({
+                              id: photo.id,
+                              title: photo.title,
+                              image_url: photo.image_url,
+                              subtitle: author
+                                ? `${author.name} · @${author.username}`
+                                : undefined,
+                            })
+                          }
+                          className="shrink-0 rounded-xl overflow-hidden focus-visible:outline-2 focus-visible:outline-black"
+                        >
+                          <ResilientImage
+                            src={photo.image_url}
+                            alt={photo.title}
+                            containerClassName="w-16 h-16 rounded-xl border border-black/[0.08]"
+                            className="w-full h-full object-cover"
+                          />
+                        </button>
 
-                    <div className="min-w-0 space-y-1">
-                      <p className="text-sm font-medium text-[#0A0A0A] truncate">
-                        {photo.title}
-                      </p>
+                        <div className="min-w-0 space-y-1">
+                          <p className="text-sm font-medium text-[#0A0A0A] truncate">
+                            {photo.title}
+                          </p>
 
-                      <div className="flex flex-wrap items-center gap-1.5 text-xs text-[#737373]">
-                        {author ? (
-                          <span className="inline-flex items-center gap-1 text-[#0A0A0A] font-medium">
-                            {author.avatar_url ? (
-                              <img
-                                src={author.avatar_url}
-                                alt={author.name}
-                                referrerPolicy="no-referrer"
-                                className="w-4 h-4 rounded-full object-cover"
-                              />
-                            ) : (
-                              <span className="w-4 h-4 rounded-full bg-[#0A0A0A] text-white text-[8px] flex items-center justify-center">
-                                {getInitials(author.name)}
+                          <div className="flex flex-wrap items-center gap-1.5 text-xs text-[#737373]">
+                            {author ? (
+                              <span className="inline-flex items-center gap-1 text-[#0A0A0A] font-medium">
+                                {author.avatar_url ? (
+                                  <img
+                                    src={author.avatar_url}
+                                    alt={author.name}
+                                    referrerPolicy="no-referrer"
+                                    className="w-4 h-4 rounded-full object-cover"
+                                  />
+                                ) : (
+                                  <span className="w-4 h-4 rounded-full bg-[#0A0A0A] text-white text-[8px] flex items-center justify-center">
+                                    {getInitials(author.name)}
+                                  </span>
+                                )}
+                                <span>{author.name}</span>
+                                <VerifiedBadge
+                                  username={author.username}
+                                  isVerified={author.is_verified}
+                                />
+                                <span className="text-[#737373] font-normal">
+                                  @{author.username}
+                                </span>
                               </span>
+                            ) : (
+                              <span>Unknown user</span>
                             )}
-                            <span>{author.name}</span>
-                            <VerifiedBadge
-                              username={author.username}
-                              isVerified={author.is_verified}
-                            />
-                            <span className="text-[#737373] font-normal">
-                              @{author.username}
+                            <span aria-hidden="true">·</span>
+                            <span className="capitalize">{photo.privacy}</span>
+                            <span aria-hidden="true">·</span>
+                            <span className="tabular-nums">
+                              {formatDate(photo.photo_date || photo.created_at)}
                             </span>
-                          </span>
-                        ) : (
-                          <span>Unknown user</span>
+                            {authorBanned && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="px-2 py-0.5 rounded-full bg-red-50 border border-red-200 text-red-700 text-[10px] font-medium">
+                                  Banned
+                                </span>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
+                        {author && !isConfirming && (
+                          <button
+                            type="button"
+                            onClick={() => openBanModal(author)}
+                            className={`min-h-[40px] px-3 py-2 rounded-xl border text-xs font-medium inline-flex items-center gap-1.5 transition-colors ${
+                              authorBanned
+                                ? 'border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100'
+                                : 'border-black/[0.1] text-[#0A0A0A] hover:bg-[#F5F5F7]'
+                            }`}
+                          >
+                            <Ban className="w-3.5 h-3.5" />
+                            <span>{authorBanned ? 'Banned' : 'Ban'}</span>
+                          </button>
                         )}
-                        <span aria-hidden="true">·</span>
-                        <span className="capitalize">{photo.privacy}</span>
-                        <span aria-hidden="true">·</span>
-                        <span className="tabular-nums">
-                          {formatDate(photo.photo_date || photo.created_at)}
-                        </span>
+
+                        {isConfirming ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(null)}
+                              disabled={isDeleting}
+                              className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#F5F5F7] hover:bg-black/[0.08] text-xs font-medium text-[#0A0A0A]"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeletePost(photo)}
+                              disabled={isDeleting}
+                              className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-medium disabled:opacity-50"
+                            >
+                              {isDeleting ? 'Deleting...' : 'Confirm Delete'}
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteId(photo.id)}
+                            className="min-h-[40px] px-3.5 py-2 rounded-xl border border-red-200 text-red-600 hover:bg-red-50 text-xs font-medium inline-flex items-center gap-1.5 transition-colors"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span>Delete</span>
+                          </button>
+                        )}
                       </div>
                     </div>
-                  </div>
+                  );
+                })}
+              </div>
+            )
+          ) : loadingUsers && users.length === 0 ? (
+            <div className="space-y-3 animate-pulse">
+              {[1, 2, 3, 4].map((i) => (
+                <div key={i} className="h-20 rounded-2xl bg-[#F5F5F7]" />
+              ))}
+            </div>
+          ) : filteredUsers.length === 0 ? (
+            <div className="py-16 text-center rounded-3xl border border-black/[0.06] bg-[#FAFAFA]">
+              <p className="text-xs text-[#737373]">
+                {userFilter === 'banned' ? 'No banned users.' : 'No users found.'}
+              </p>
+            </div>
+          ) : (
+            <div className="divide-y divide-black/[0.06] border border-black/[0.08] rounded-3xl bg-white overflow-hidden">
+              {filteredUsers.map((user) => {
+                const activeBan = isBanActive(user.banned_until);
+                const permanentBan = isPermanentBan(user.banned_until);
+                const busy = banBusyId === user.id;
 
-                  <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
-                    {isConfirming ? (
-                      <>
+                return (
+                  <div
+                    key={user.id}
+                    className="p-4 sm:px-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+                  >
+                    <div className="flex items-start sm:items-center gap-3.5 min-w-0">
+                      {user.avatar_url ? (
+                        <img
+                          src={user.avatar_url}
+                          alt={user.name}
+                          referrerPolicy="no-referrer"
+                          className="w-11 h-11 rounded-full object-cover border border-black/[0.08] shrink-0"
+                        />
+                      ) : (
+                        <div className="w-11 h-11 rounded-full bg-[#0A0A0A] text-white text-xs font-medium flex items-center justify-center shrink-0">
+                          {getInitials(user.name)}
+                        </div>
+                      )}
+
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-sm font-medium text-[#0A0A0A] truncate">
+                            {user.name}
+                          </span>
+                          <VerifiedBadge
+                            username={user.username}
+                            isVerified={user.is_verified}
+                          />
+                          <span className="text-xs text-[#737373]">
+                            @{user.username}
+                          </span>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1.5 text-xs text-[#737373]">
+                          {user.email && <span className="truncate">{user.email}</span>}
+                          {user.email && <span aria-hidden="true">·</span>}
+                          <span className="tabular-nums">
+                            Joined {formatDate(user.created_at)}
+                          </span>
+                        </div>
+
+                        {activeBan && user.banned_until && (
+                          <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-red-50 border border-red-200 text-red-700 text-[11px] font-medium">
+                              <Clock className="w-3 h-3" />
+                              <span>
+                                {permanentBan
+                                  ? 'Permanent ban'
+                                  : `Banned until ${formatBanExpiry(user.banned_until)}`}
+                              </span>
+                            </span>
+                            {user.ban_reason && (
+                              <span className="text-[11px] text-[#737373] truncate max-w-md">
+                                Reason: {user.ban_reason}
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
+                      {activeBan && (
                         <button
                           type="button"
-                          onClick={() => setConfirmDeleteId(null)}
-                          disabled={isDeleting}
-                          className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#F5F5F7] hover:bg-black/[0.08] text-xs font-medium text-[#0A0A0A]"
+                          disabled={busy}
+                          onClick={() => handleUnbanUser(user)}
+                          className="min-h-[40px] px-3.5 py-2 rounded-xl border border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 text-xs font-medium inline-flex items-center gap-1.5 transition-colors disabled:opacity-50"
                         >
-                          Cancel
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          <span>{busy ? 'Updating...' : 'Unban'}</span>
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => handleDeletePost(photo)}
-                          disabled={isDeleting}
-                          className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-medium disabled:opacity-50"
-                        >
-                          {isDeleting ? 'Deleting...' : 'Confirm Delete'}
-                        </button>
-                      </>
-                    ) : (
+                      )}
+
                       <button
                         type="button"
-                        onClick={() => setConfirmDeleteId(photo.id)}
-                        className="min-h-[40px] px-3.5 py-2 rounded-xl border border-red-200 text-red-600 hover:bg-red-50 text-xs font-medium inline-flex items-center gap-1.5 transition-colors"
+                        disabled={busy}
+                        onClick={() => openBanModal(user)}
+                        className="min-h-[40px] px-3.5 py-2 rounded-xl border border-red-200 text-red-600 hover:bg-red-50 text-xs font-medium inline-flex items-center gap-1.5 transition-colors disabled:opacity-50"
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
-                        <span>Delete</span>
+                        <Ban className="w-3.5 h-3.5" />
+                        <span>{activeBan ? 'Change Ban' : 'Ban'}</span>
                       </button>
-                    )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {banModalUser && (
+        <ModalPortal>
+          <div
+            className="fixed inset-0 z-50 bg-black/40 backdrop-blur-sm flex items-center justify-center p-4 animate-modal-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Ban ${banModalUser.username}`}
+            onClick={() => {
+              if (!banBusyId) setBanModalUser(null);
+            }}
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-md bg-white border border-black/[0.08] rounded-3xl p-6 shadow-2xl space-y-5 animate-modal-pop"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <h2 className="text-lg font-semibold tracking-tight text-[#0A0A0A]">
+                    Ban User
+                  </h2>
+                  <p className="text-xs text-[#737373] mt-0.5">
+                    {banModalUser.name} · @{banModalUser.username}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setBanModalUser(null)}
+                  disabled={Boolean(banBusyId)}
+                  aria-label="Close ban modal"
+                  className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-full hover:bg-[#F5F5F7] transition-colors"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <form onSubmit={handleApplyBan} className="space-y-4">
+                <div>
+                  <label className="block text-xs font-medium text-[#0A0A0A] mb-2">
+                    Ban Period
+                  </label>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                    {BAN_PRESET_OPTIONS.map((option) => {
+                      const active = banPreset === option.id;
+                      return (
+                        <button
+                          key={option.id}
+                          type="button"
+                          onClick={() => setBanPreset(option.id)}
+                          className={`min-h-[40px] px-3 py-2 rounded-xl text-xs font-medium border transition-colors ${
+                            active
+                              ? 'bg-[#0A0A0A] text-white border-[#0A0A0A]'
+                              : 'bg-[#F5F5F7] text-[#0A0A0A] border-transparent hover:bg-black/[0.08]'
+                          }`}
+                        >
+                          {option.label}
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
-              );
-            })}
+
+                {banPreset === 'custom' && (
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="block text-xs font-medium text-[#0A0A0A] mb-1.5">
+                        Duration
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        step={1}
+                        value={customValue}
+                        onChange={(e) => setCustomValue(e.target.value)}
+                        className="w-full min-h-[42px] px-3.5 py-2 rounded-xl bg-[#F5F5F7] border border-transparent focus:bg-white focus:border-[#0A0A0A] outline-none text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-[#0A0A0A] mb-1.5">
+                        Unit
+                      </label>
+                      <select
+                        value={customUnit}
+                        onChange={(e) => setCustomUnit(e.target.value as CustomUnit)}
+                        className="w-full min-h-[42px] px-3 py-2 rounded-xl bg-[#F5F5F7] border border-transparent focus:bg-white focus:border-[#0A0A0A] outline-none text-sm"
+                      >
+                        <option value="hours">Hours</option>
+                        <option value="days">Days</option>
+                      </select>
+                    </div>
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-xs font-medium text-[#0A0A0A] mb-1.5">
+                    Reason (optional)
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={280}
+                    value={banReason}
+                    onChange={(e) => setBanReason(e.target.value)}
+                    placeholder="Violation of community rules..."
+                    className="w-full min-h-[42px] px-3.5 py-2 rounded-xl bg-[#F5F5F7] border border-transparent focus:bg-white focus:border-[#0A0A0A] outline-none text-base md:text-sm transition-colors"
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center justify-end gap-2 pt-2">
+                  {isBanActive(banModalUser.banned_until) && (
+                    <button
+                      type="button"
+                      disabled={Boolean(banBusyId)}
+                      onClick={() => handleUnbanUser(banModalUser)}
+                      className="min-h-[42px] px-4 py-2 rounded-xl border border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 text-xs font-medium mr-auto transition-colors disabled:opacity-50"
+                    >
+                      Unban
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    disabled={Boolean(banBusyId)}
+                    onClick={() => setBanModalUser(null)}
+                    className="min-h-[42px] px-4 py-2 rounded-xl bg-[#F5F5F7] hover:bg-black/[0.08] text-xs font-medium text-[#0A0A0A] transition-colors"
+                  >
+                    Cancel
+                  </button>
+
+                  <button
+                    type="submit"
+                    disabled={Boolean(banBusyId)}
+                    className="min-h-[42px] px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-medium transition-colors disabled:opacity-50"
+                  >
+                    {banBusyId === banModalUser.id ? 'Applying...' : 'Apply Ban'}
+                  </button>
+                </div>
+              </form>
+            </div>
           </div>
-        )}
-      </div>
+        </ModalPortal>
+      )}
     </div>
   );
 };

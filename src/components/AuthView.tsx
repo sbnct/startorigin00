@@ -92,7 +92,40 @@ export const AuthView: React.FC<AuthViewProps> = ({
       });
 
       if (signInErr) {
-        setError(signInErr.message);
+        if (signInErr.message.toLowerCase().includes('banned')) {
+          const { data: banInfo } = await supabase
+            .from('profiles')
+            .select('banned_until, ban_reason')
+            .ilike('email', loginEmail)
+            .maybeSingle();
+
+          const untilStr = (banInfo as { banned_until?: string | null } | null)
+            ?.banned_until;
+          const reasonStr = (banInfo as { ban_reason?: string | null } | null)
+            ?.ban_reason;
+
+          let msg = 'This account is currently suspended.';
+          if (untilStr) {
+            const ts = new Date(untilStr).getTime();
+            const isPermanent =
+              Number.isFinite(ts) && ts > Date.now() + 50 * 365 * 24 * 3600_000;
+            if (isPermanent) {
+              msg = 'This account is suspended permanently.';
+            } else if (Number.isFinite(ts)) {
+              const formatted = new Date(untilStr).toLocaleString(undefined, {
+                dateStyle: 'medium',
+                timeStyle: 'short',
+              });
+              msg = `This account is suspended until ${formatted}.`;
+            }
+          }
+          if (reasonStr) {
+            msg += ` Reason: ${reasonStr}`;
+          }
+          setError(msg);
+        } else {
+          setError(signInErr.message);
+        }
         resetCaptcha();
         return;
       }
