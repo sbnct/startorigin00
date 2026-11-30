@@ -107,6 +107,42 @@ function requireAdmin(req: Request, res: Response, next: NextFunction): void {
   next();
 }
 
+interface AdminActor {
+  isSubnocte: boolean;
+  username: string | null;
+}
+
+async function resolveAdminActor(req: Request): Promise<AdminActor> {
+  const rawHeader = req.headers['x-supabase-token'];
+  const supabaseToken = (Array.isArray(rawHeader) ? rawHeader[0] : rawHeader)?.trim();
+  if (!supabaseToken) {
+    return { isSubnocte: false, username: null };
+  }
+
+  try {
+    const supabaseAdmin = getSupabaseAdmin();
+    const { data, error } = await supabaseAdmin.auth.getUser(supabaseToken);
+    if (error || !data?.user) {
+      return { isSubnocte: false, username: null };
+    }
+
+    const { data: profile } = await supabaseAdmin
+      .from('profiles')
+      .select('username')
+      .eq('id', data.user.id)
+      .maybeSingle();
+
+    const username =
+      typeof profile?.username === 'string' ? profile.username : null;
+    const isSubnocte = Boolean(
+      username && username.trim().toLowerCase() === 'subnocte'
+    );
+    return { isSubnocte, username };
+  } catch {
+    return { isSubnocte: false, username: null };
+  }
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json());
@@ -130,15 +166,24 @@ async function startServer() {
     res.json({ token });
   });
 
-  app.get('/api/admin/session', (req: Request, res: Response) => {
+  app.get('/api/admin/session', async (req: Request, res: Response) => {
     const valid = verifyAdminToken(extractToken(req));
-    res.json({ authenticated: valid });
+    const actor = valid
+      ? await resolveAdminActor(req)
+      : { isSubnocte: false, username: null };
+    res.json({
+      authenticated: valid,
+      isSubnocte: actor.isSubnocte,
+      actorUsername: actor.username,
+    });
   });
 
-  app.get('/api/admin/photos', requireAdmin, async (_req: Request, res: Response) => {
+  app.get('/api/admin/photos', requireAdmin, async (req: Request, res: Response) => {
     try {
       const supabaseAdmin = getSupabaseAdmin();
-      const { data: photos, error } = await supabaseAdmin
+      const actor = await resolveAdminActor(req);
+
+      let photosQuery = supabaseAdmin
         .from('photos')
         .select(
           `
@@ -149,12 +194,22 @@ async function startServer() {
         .order('created_at', { ascending: false })
         .limit(250);
 
+      if (!actor.isSubnocte) {
+        photosQuery = photosQuery.neq('privacy', 'followers');
+      }
+
+      const { data: photos, error } = await photosQuery;
+
       if (error) {
         res.status(500).json({ error: error.message });
         return;
       }
 
-      res.json({ photos: photos || [] });
+      res.json({
+        photos: photos || [],
+        isSubnocte: actor.isSubnocte,
+        actorUsername: actor.username,
+      });
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Failed to load photos.',
@@ -163,6 +218,15 @@ async function startServer() {
   });
 
   app.delete('/api/admin/photos/:id', requireAdmin, async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor.isSubnocte) {
+      res.status(403).json({
+        error:
+          'Thank you! You can screenshot this post and send it to subnocte, so he can delete it.',
+      });
+      return;
+    }
+
     const photoId = req.params.id;
     if (!photoId) {
       res.status(400).json({ error: 'Photo ID is required.' });
@@ -209,9 +273,10 @@ async function startServer() {
     }
   });
 
-  app.get('/api/admin/users', requireAdmin, async (_req: Request, res: Response) => {
+  app.get('/api/admin/users', requireAdmin, async (req: Request, res: Response) => {
     try {
       const supabaseAdmin = getSupabaseAdmin();
+      const actor = await resolveAdminActor(req);
       const { data: users, error } = await supabaseAdmin
         .from('profiles')
         .select('*')
@@ -223,7 +288,11 @@ async function startServer() {
         return;
       }
 
-      res.json({ users: users || [] });
+      res.json({
+        users: users || [],
+        isSubnocte: actor.isSubnocte,
+        actorUsername: actor.username,
+      });
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Failed to load users.',
@@ -232,6 +301,14 @@ async function startServer() {
   });
 
   app.post('/api/admin/users', requireAdmin, async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (!actor.isSubnocte) {
+      res.status(403).json({
+        error: 'Only @subnocte can ban or unban users.',
+      });
+      return;
+    }
+
     const body = (req.body || {}) as {
       userId?: unknown;
       unban?: unknown;

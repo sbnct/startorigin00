@@ -121,3 +121,39 @@ export function parseJsonBody(req: ApiRequestLike): Record<string, unknown> {
   }
   return {};
 }
+
+export interface AdminActor {
+  isSubnocte: boolean;
+  username: string | null;
+}
+
+export async function resolveAdminActor(req: ApiRequestLike): Promise<AdminActor> {
+  const rawHeader = req.headers['x-supabase-token'];
+  const supabaseToken = (Array.isArray(rawHeader) ? rawHeader[0] : rawHeader)?.trim();
+  if (!supabaseToken) {
+    return { isSubnocte: false, username: null };
+  }
+
+  try {
+    const supabaseAdmin = getSupabaseAdmin();
+    const { data, error } = await supabaseAdmin.auth.getUser(supabaseToken);
+    if (error || !data?.user) {
+      return { isSubnocte: false, username: null };
+    }
+
+    const { data: profile } = await supabaseAdmin
+      .from('profiles')
+      .select('username')
+      .eq('id', data.user.id)
+      .maybeSingle();
+
+    const username =
+      typeof profile?.username === 'string' ? profile.username : null;
+    const isSubnocte = Boolean(
+      username && username.trim().toLowerCase() === 'subnocte'
+    );
+    return { isSubnocte, username };
+  } catch {
+    return { isSubnocte: false, username: null };
+  }
+}

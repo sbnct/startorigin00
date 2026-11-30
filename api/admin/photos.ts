@@ -3,6 +3,7 @@ import {
   ApiResponseLike,
   extractToken,
   getSupabaseAdmin,
+  resolveAdminActor,
   verifyAdminToken,
 } from '../_admin.js';
 
@@ -20,7 +21,9 @@ export default async function handler(req: ApiRequestLike, res: ApiResponseLike)
 
   try {
     const supabaseAdmin = getSupabaseAdmin();
-    const { data: photos, error } = await supabaseAdmin
+    const actor = await resolveAdminActor(req);
+
+    let photosQuery = supabaseAdmin
       .from('photos')
       .select(
         `
@@ -31,12 +34,22 @@ export default async function handler(req: ApiRequestLike, res: ApiResponseLike)
       .order('created_at', { ascending: false })
       .limit(250);
 
+    if (!actor.isSubnocte) {
+      photosQuery = photosQuery.neq('privacy', 'followers');
+    }
+
+    const { data: photos, error } = await photosQuery;
+
     if (error) {
       res.status(500).json({ error: error.message });
       return;
     }
 
-    res.status(200).json({ photos: photos || [] });
+    res.status(200).json({
+      photos: photos || [],
+      isSubnocte: actor.isSubnocte,
+      actorUsername: actor.username,
+    });
   } catch (err) {
     res.status(500).json({
       error: err instanceof Error ? err.message : 'Failed to load photos.',

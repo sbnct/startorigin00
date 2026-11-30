@@ -3,6 +3,7 @@ import {
   ApiResponseLike,
   extractToken,
   getSupabaseAdmin,
+  resolveAdminActor,
   verifyAdminToken,
 } from '../../_admin.js';
 
@@ -15,6 +16,15 @@ export default async function handler(req: ApiRequestLike, res: ApiResponseLike)
   const token = extractToken(req);
   if (!verifyAdminToken(token)) {
     res.status(401).json({ error: 'Unauthorized' });
+    return;
+  }
+
+  const actor = await resolveAdminActor(req);
+  if (!actor.isSubnocte) {
+    res.status(403).json({
+      error:
+        'Thank you! You can screenshot this post and send it to subnocte, so he can delete it.',
+    });
     return;
   }
 

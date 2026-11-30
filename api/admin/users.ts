@@ -4,6 +4,7 @@ import {
   extractToken,
   getSupabaseAdmin,
   parseJsonBody,
+  resolveAdminActor,
   verifyAdminToken,
 } from '../_admin.js';
 
@@ -13,6 +14,8 @@ export default async function handler(req: ApiRequestLike, res: ApiResponseLike)
     res.status(401).json({ error: 'Unauthorized' });
     return;
   }
+
+  const actor = await resolveAdminActor(req);
 
   if (req.method === 'GET') {
     try {
@@ -28,7 +31,11 @@ export default async function handler(req: ApiRequestLike, res: ApiResponseLike)
         return;
       }
 
-      res.status(200).json({ users: users || [] });
+      res.status(200).json({
+        users: users || [],
+        isSubnocte: actor.isSubnocte,
+        actorUsername: actor.username,
+      });
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Failed to load users.',
@@ -38,6 +45,13 @@ export default async function handler(req: ApiRequestLike, res: ApiResponseLike)
   }
 
   if (req.method === 'POST') {
+    if (!actor.isSubnocte) {
+      res.status(403).json({
+        error: 'Only @subnocte can ban or unban users.',
+      });
+      return;
+    }
+
     const body = parseJsonBody(req);
     const userId = typeof body.userId === 'string' ? body.userId.trim() : '';
     if (!userId) {

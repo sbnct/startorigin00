@@ -393,7 +393,12 @@ function AppContent() {
   if (isAdminRoute) {
     return (
       <>
-        <AdminView onExitAdmin={handleExitAdmin} onOpenCinema={openCinema} />
+        <AdminView
+          onExitAdmin={handleExitAdmin}
+          onOpenCinema={openCinema}
+          supabaseAccessToken={session?.access_token || null}
+          currentUserUsername={currentUserProfile?.username || null}
+        />
         <CinemaModal
           items={cinemaState?.items || []}
           initialIndex={cinemaState?.index || 0}

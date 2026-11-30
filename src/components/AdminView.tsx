@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
   Ban,
+  Camera,
   CheckCircle2,
   Clock,
   Lock,
@@ -23,6 +24,8 @@ import { ModalPortal } from './ModalPortal';
 interface AdminViewProps {
   onExitAdmin: () => void;
   onOpenCinema: (photo: CinemaPhoto) => void;
+  supabaseAccessToken?: string | null;
+  currentUserUsername?: string | null;
 }
 
 type AdminTab = 'posts' | 'users';
@@ -83,6 +86,8 @@ async function readJsonSafe(res: Response): Promise<Record<string, any>> {
 export const AdminView: React.FC<AdminViewProps> = ({
   onExitAdmin,
   onOpenCinema,
+  supabaseAccessToken = null,
+  currentUserUsername = null,
 }) => {
   const [token, setToken] = useState<string | null>(() => {
     try {
@@ -95,6 +100,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
   const [authError, setAuthError] = useState<string | null>(null);
   const [authLoading, setAuthLoading] = useState(false);
 
+  const [isSubnocte, setIsSubnocte] = useState(false);
   const [adminTab, setAdminTab] = useState<AdminTab>('posts');
   const [photos, setPhotos] = useState<PhotoWithAuthor[]>([]);
   const [users, setUsers] = useState<Profile[]>([]);
@@ -106,6 +112,9 @@ export const AdminView: React.FC<AdminViewProps> = ({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [restrictedDeletePhoto, setRestrictedDeletePhoto] =
+    useState<PhotoWithAuthor | null>(null);
+  const [restrictedNotice, setRestrictedNotice] = useState<string | null>(null);
 
   const [banModalUser, setBanModalUser] = useState<BanTargetUser | null>(null);
   const [banPreset, setBanPreset] = useState<BanPreset>('24h');
@@ -116,6 +125,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
 
   const clearToken = useCallback(() => {
     setToken(null);
+    setIsSubnocte(false);
     try {
       sessionStorage.removeItem(ADMIN_TOKEN_STORAGE_KEY);
     } catch {
@@ -123,15 +133,30 @@ export const AdminView: React.FC<AdminViewProps> = ({
     }
   }, []);
 
+  const getAuthHeaders = useCallback(
+    (includeJson = false): Record<string, string> => {
+      const headers: Record<string, string> = {};
+      if (includeJson) {
+        headers['Content-Type'] = 'application/json';
+      }
+      if (token) {
+        headers.Authorization = `Bearer ${token}`;
+      }
+      if (supabaseAccessToken) {
+        headers['X-Supabase-Token'] = supabaseAccessToken;
+      }
+      return headers;
+    },
+    [token, supabaseAccessToken]
+  );
+
   const loadPhotos = useCallback(async () => {
     if (!token) return;
     setLoadingPhotos(true);
     setError(null);
     try {
       const res = await fetch('/api/admin/photos', {
-        headers: {
-          Authorization: `Bearer ${token}`,
-        },
+        headers: getAuthHeaders(),
       });
       if (res.status === 401) {
         clearToken();
@@ -143,22 +168,21 @@ export const AdminView: React.FC<AdminViewProps> = ({
         setError(data.error || `Failed to load posts (HTTP ${res.status}).`);
         return;
       }
+      setIsSubnocte(data.isSubnocte === true);
       setPhotos((data.photos as PhotoWithAuthor[]) || []);
     } catch {
       setError('Network error while loading posts.');
     } finally {
       setLoadingPhotos(false);
     }
-  }, [token, clearToken]);
+  }, [token, getAuthHeaders, clearToken]);
 
   const loadUsers = useCallback(async () => {
     if (!token) return;
     setLoadingUsers(true);
     try {
       const res = await fetch('/api/admin/users', {
-        headers: {
-          Authorization: `Bearer ${token}`,
-        },
+        headers: getAuthHeaders(),
       });
       if (res.status === 401) {
         clearToken();
@@ -170,13 +194,16 @@ export const AdminView: React.FC<AdminViewProps> = ({
         setError((prev) => prev || data.error || `Failed to load users (HTTP ${res.status}).`);
         return;
       }
+      if (typeof data.isSubnocte === 'boolean') {
+        setIsSubnocte(data.isSubnocte);
+      }
       setUsers((data.users as Profile[]) || []);
     } catch {
       setError((prev) => prev || 'Network error while loading users.');
     } finally {
       setLoadingUsers(false);
     }
-  }, [token, clearToken]);
+  }, [token, getAuthHeaders, clearToken]);
 
   const refreshAll = useCallback(() => {
     loadPhotos();
@@ -190,15 +217,17 @@ export const AdminView: React.FC<AdminViewProps> = ({
   }, [token, refreshAll]);
 
   useEffect(() => {
-    if (!banModalUser) return;
+    if (!banModalUser && !restrictedDeletePhoto && !restrictedNotice) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !banBusyId) {
         setBanModalUser(null);
+        setRestrictedDeletePhoto(null);
+        setRestrictedNotice(null);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [banModalUser, banBusyId]);
+  }, [banModalUser, restrictedDeletePhoto, restrictedNotice, banBusyId]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -237,18 +266,27 @@ export const AdminView: React.FC<AdminViewProps> = ({
 
   const handleDeletePost = async (photo: PhotoWithAuthor) => {
     if (!token) return;
+    if (!isSubnocte) {
+      setConfirmDeleteId(null);
+      setRestrictedDeletePhoto(photo);
+      return;
+    }
+
     setDeletingId(photo.id);
     setError(null);
     setNotice(null);
     try {
       const res = await fetch(`/api/admin/photos/${encodeURIComponent(photo.id)}`, {
         method: 'DELETE',
-        headers: {
-          Authorization: `Bearer ${token}`,
-        },
+        headers: getAuthHeaders(),
       });
       if (res.status === 401) {
         clearToken();
+        return;
+      }
+      if (res.status === 403) {
+        setConfirmDeleteId(null);
+        setRestrictedDeletePhoto(photo);
         return;
       }
       const data = await readJsonSafe(res);
@@ -267,6 +305,12 @@ export const AdminView: React.FC<AdminViewProps> = ({
   };
 
   const openBanModal = (targetUser: BanTargetUser) => {
+    if (!isSubnocte) {
+      setRestrictedNotice(
+        `Only @subnocte can ban or unban users. You can screenshot @${targetUser.username}'s profile and send it to subnocte.`
+      );
+      return;
+    }
     const existing: BanTargetUser = users.find((u) => u.id === targetUser.id) || targetUser;
     setBanModalUser(existing);
     setBanPreset(isPermanentBan(existing.banned_until) ? 'permanent' : '24h');
@@ -318,10 +362,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
     try {
       const res = await fetch('/api/admin/users', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
+        headers: getAuthHeaders(true),
         body: JSON.stringify({
           userId: banModalUser.id,
           permanent,
@@ -356,16 +397,19 @@ export const AdminView: React.FC<AdminViewProps> = ({
 
   const handleUnbanUser = async (targetUser: BanTargetUser) => {
     if (!token) return;
+    if (!isSubnocte) {
+      setRestrictedNotice(
+        `Only @subnocte can ban or unban users. You can screenshot @${targetUser.username}'s profile and send it to subnocte.`
+      );
+      return;
+    }
     setBanBusyId(targetUser.id);
     setError(null);
     setNotice(null);
     try {
       const res = await fetch('/api/admin/users', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
+        headers: getAuthHeaders(true),
         body: JSON.stringify({
           userId: targetUser.id,
           unban: true,
@@ -406,16 +450,21 @@ export const AdminView: React.FC<AdminViewProps> = ({
     [users]
   );
 
+  const visiblePhotos = useMemo(() => {
+    if (isSubnocte) return photos;
+    return photos.filter((p) => p.privacy !== 'followers');
+  }, [photos, isSubnocte]);
+
   const filteredPhotos = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return photos;
-    return photos.filter((p) => {
+    if (!q) return visiblePhotos;
+    return visiblePhotos.filter((p) => {
       const titleMatch = p.title.toLowerCase().includes(q);
       const userMatch = (p.profiles?.username || '').toLowerCase().includes(q);
       const nameMatch = (p.profiles?.name || '').toLowerCase().includes(q);
       return titleMatch || userMatch || nameMatch;
     });
-  }, [photos, query]);
+  }, [visiblePhotos, query]);
 
   const filteredUsers = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -503,13 +552,29 @@ export const AdminView: React.FC<AdminViewProps> = ({
               <Shield className="w-4 h-4" strokeWidth={1.75} />
             </div>
             <div>
-              <h1 className="text-xl sm:text-2xl font-semibold tracking-tight text-[#0A0A0A]">
-                Admin Panel
-              </h1>
-              <p className="text-xs text-[#737373] tabular-nums">
-                {photos.length} {photos.length === 1 ? 'post' : 'posts'} · {users.length}{' '}
+              <div className="flex flex-wrap items-center gap-2">
+                <h1 className="text-xl sm:text-2xl font-semibold tracking-tight text-[#0A0A0A]">
+                  Admin Panel
+                </h1>
+                <span
+                  className={`px-2.5 py-0.5 rounded-full text-[11px] font-medium border ${
+                    isSubnocte
+                      ? 'bg-[#0A0A0A] text-white border-[#0A0A0A]'
+                      : 'bg-[#F5F5F7] text-[#737373] border-black/[0.08]'
+                  }`}
+                >
+                  {isSubnocte
+                    ? '@subnocte · Owner'
+                    : currentUserUsername
+                    ? `@${currentUserUsername} · View Only`
+                    : 'Moderator View'}
+                </span>
+              </div>
+              <p className="text-xs text-[#737373] tabular-nums mt-0.5">
+                {visiblePhotos.length} {visiblePhotos.length === 1 ? 'post' : 'posts'} · {users.length}{' '}
                 {users.length === 1 ? 'user' : 'users'}
                 {bannedUsersCount > 0 ? ` · ${bannedUsersCount} banned` : ''}
+                {!isSubnocte ? ' · Followers-only posts hidden' : ''}
               </p>
             </div>
           </div>
@@ -556,7 +621,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
               setQuery('');
             }}
             items={[
-              { id: 'posts', label: `Posts (${photos.length})` },
+              { id: 'posts', label: `Posts (${visiblePhotos.length})` },
               {
                 id: 'users',
                 label: (
@@ -738,7 +803,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
                           </button>
                         )}
 
-                        {isConfirming ? (
+                        {isConfirming && isSubnocte ? (
                           <>
                             <button
                               type="button"
@@ -760,7 +825,13 @@ export const AdminView: React.FC<AdminViewProps> = ({
                         ) : (
                           <button
                             type="button"
-                            onClick={() => setConfirmDeleteId(photo.id)}
+                            onClick={() => {
+                              if (isSubnocte) {
+                                setConfirmDeleteId(photo.id);
+                              } else {
+                                setRestrictedDeletePhoto(photo);
+                              }
+                            }}
                             className="min-h-[40px] px-3.5 py-2 rounded-xl border border-red-200 text-red-600 hover:bg-red-50 text-xs font-medium inline-flex items-center gap-1.5 transition-colors"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
@@ -1020,6 +1091,99 @@ export const AdminView: React.FC<AdminViewProps> = ({
                   </button>
                 </div>
               </form>
+            </div>
+          </div>
+        </ModalPortal>
+      )}
+
+      {(restrictedDeletePhoto || restrictedNotice) && (
+        <ModalPortal>
+          <div
+            className="fixed inset-0 z-50 bg-black/40 backdrop-blur-sm flex items-center justify-center p-4 animate-modal-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Send screenshot to subnocte"
+            onClick={() => {
+              setRestrictedDeletePhoto(null);
+              setRestrictedNotice(null);
+            }}
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-md bg-white border border-black/[0.08] rounded-3xl p-6 shadow-2xl space-y-5 animate-modal-pop"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-2xl bg-[#F5F5F7] text-[#0A0A0A] flex items-center justify-center shrink-0">
+                    <Camera className="w-4 h-4" strokeWidth={1.75} />
+                  </div>
+                  <div>
+                    <h2 className="text-base font-semibold tracking-tight text-[#0A0A0A]">
+                      {restrictedDeletePhoto ? 'Delete Request' : 'Owner Action'}
+                    </h2>
+                    <p className="text-xs text-[#737373]">
+                      @subnocte review required
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRestrictedDeletePhoto(null);
+                    setRestrictedNotice(null);
+                  }}
+                  aria-label="Close modal"
+                  className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-full hover:bg-[#F5F5F7] transition-colors"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <p className="text-sm text-[#0A0A0A] leading-relaxed">
+                {restrictedDeletePhoto
+                  ? 'Thank you! You can screenshot this post and send it to subnocte, so he can delete it.'
+                  : restrictedNotice}
+              </p>
+
+              {restrictedDeletePhoto && (
+                <div className="p-3 rounded-2xl bg-[#F5F5F7] border border-black/[0.06] flex items-center gap-3">
+                  <ResilientImage
+                    src={restrictedDeletePhoto.image_url}
+                    alt={restrictedDeletePhoto.title}
+                    containerClassName="w-14 h-14 rounded-xl border border-black/[0.08] shrink-0"
+                    className="w-full h-full object-cover"
+                  />
+                  <div className="min-w-0">
+                    <p className="text-sm font-medium text-[#0A0A0A] truncate">
+                      {restrictedDeletePhoto.title}
+                    </p>
+                    <p className="text-xs text-[#737373] truncate">
+                      {restrictedDeletePhoto.profiles
+                        ? `${restrictedDeletePhoto.profiles.name} · @${restrictedDeletePhoto.profiles.username}`
+                        : 'Unknown user'}
+                    </p>
+                    <p className="text-[11px] text-[#737373] tabular-nums">
+                      {formatDate(
+                        restrictedDeletePhoto.photo_date ||
+                          restrictedDeletePhoto.created_at
+                      )}
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRestrictedDeletePhoto(null);
+                    setRestrictedNotice(null);
+                  }}
+                  className="min-h-[42px] px-5 py-2 rounded-xl bg-[#0A0A0A] hover:bg-black/85 text-white text-xs font-medium transition-colors"
+                >
+                  Got it
+                </button>
+              </div>
             </div>
           </div>
         </ModalPortal>
