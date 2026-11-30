@@ -277,6 +277,70 @@ async function startServer() {
     try {
       const supabaseAdmin = getSupabaseAdmin();
       const actor = await resolveAdminActor(req);
+      const connectionsFor =
+        typeof req.query?.connectionsFor === 'string'
+          ? req.query.connectionsFor.trim()
+          : '';
+
+      if (connectionsFor) {
+        if (!actor.isSubnocte) {
+          res.status(403).json({
+            error: 'Only @subnocte can view user followers, following, and restricted lists.',
+          });
+          return;
+        }
+
+        const [followersRes, followingRes, restrictedRes] = await Promise.all([
+          supabaseAdmin
+            .from('subscriptions')
+            .select(
+              'subscriber_id, profiles:subscriber_id (id, name, username, avatar_url, is_verified)'
+            )
+            .eq('target_user_id', connectionsFor)
+            .order('created_at', { ascending: false }),
+          supabaseAdmin
+            .from('subscriptions')
+            .select(
+              'target_user_id, profiles:target_user_id (id, name, username, avatar_url, is_verified)'
+            )
+            .eq('subscriber_id', connectionsFor)
+            .order('created_at', { ascending: false }),
+          supabaseAdmin
+            .from('subscription_restrictions')
+            .select(
+              'restricted_user_id, profiles:restricted_user_id (id, name, username, avatar_url, is_verified)'
+            )
+            .eq('owner_id', connectionsFor)
+            .order('created_at', { ascending: false }),
+        ]);
+
+        if (followersRes.error) {
+          res.status(500).json({ error: followersRes.error.message });
+          return;
+        }
+        if (followingRes.error) {
+          res.status(500).json({ error: followingRes.error.message });
+          return;
+        }
+        if (restrictedRes.error) {
+          res.status(500).json({ error: restrictedRes.error.message });
+          return;
+        }
+
+        const mapProfiles = (rows: unknown[] | null) =>
+          (rows || [])
+            .map((row) => (row as { profiles?: unknown })?.profiles)
+            .filter(Boolean);
+
+        res.json({
+          userId: connectionsFor,
+          followers: mapProfiles(followersRes.data),
+          following: mapProfiles(followingRes.data),
+          restricted: mapProfiles(restrictedRes.data),
+        });
+        return;
+      }
+
       const { data: users, error } = await supabaseAdmin
         .from('profiles')
         .select('*')

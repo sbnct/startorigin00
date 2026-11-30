@@ -30,6 +30,7 @@ interface AdminViewProps {
 
 type AdminTab = 'posts' | 'users';
 type UserFilter = 'all' | 'banned';
+type ConnectionTab = 'followers' | 'following' | 'restricted';
 type BanPreset = '1h' | '24h' | '72h' | '168h' | '720h' | 'permanent' | 'custom';
 type CustomUnit = 'hours' | 'days';
 type BanTargetUser = Pick<
@@ -122,6 +123,20 @@ export const AdminView: React.FC<AdminViewProps> = ({
   const [customUnit, setCustomUnit] = useState<CustomUnit>('hours');
   const [banReason, setBanReason] = useState('');
   const [banBusyId, setBanBusyId] = useState<string | null>(null);
+
+  const [connectionsUser, setConnectionsUser] = useState<BanTargetUser | null>(null);
+  const [connectionsTab, setConnectionsTab] = useState<ConnectionTab>('followers');
+  const [connectionsLoading, setConnectionsLoading] = useState(false);
+  const [connectionsError, setConnectionsError] = useState<string | null>(null);
+  const [connectionsData, setConnectionsData] = useState<{
+    followers: BanTargetUser[];
+    following: BanTargetUser[];
+    restricted: BanTargetUser[];
+  }>({
+    followers: [],
+    following: [],
+    restricted: [],
+  });
 
   const clearToken = useCallback(() => {
     setToken(null);
@@ -217,17 +232,77 @@ export const AdminView: React.FC<AdminViewProps> = ({
   }, [token, refreshAll]);
 
   useEffect(() => {
-    if (!banModalUser && !restrictedDeletePhoto && !restrictedNotice) return;
+    if (
+      !banModalUser &&
+      !restrictedDeletePhoto &&
+      !restrictedNotice &&
+      !connectionsUser
+    ) {
+      return;
+    }
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !banBusyId) {
         setBanModalUser(null);
         setRestrictedDeletePhoto(null);
         setRestrictedNotice(null);
+        setConnectionsUser(null);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [banModalUser, restrictedDeletePhoto, restrictedNotice, banBusyId]);
+  }, [
+    banModalUser,
+    restrictedDeletePhoto,
+    restrictedNotice,
+    connectionsUser,
+    banBusyId,
+  ]);
+
+  const openConnectionsModal = useCallback(
+    async (
+      targetUser: BanTargetUser,
+      initialTab: ConnectionTab = 'followers'
+    ) => {
+      if (!token || !isSubnocte) return;
+      const existing = users.find((u) => u.id === targetUser.id) || targetUser;
+      setConnectionsUser(existing);
+      setConnectionsTab(initialTab);
+      setConnectionsError(null);
+      setConnectionsLoading(true);
+      setConnectionsData({ followers: [], following: [], restricted: [] });
+
+      try {
+        const res = await fetch(
+          `/api/admin/users?connectionsFor=${encodeURIComponent(existing.id)}`,
+          {
+            headers: getAuthHeaders(),
+          }
+        );
+        if (res.status === 401) {
+          clearToken();
+          setConnectionsUser(null);
+          return;
+        }
+        const data = await readJsonSafe(res);
+        if (!res.ok) {
+          setConnectionsError(
+            data.error || `Failed to load connections (HTTP ${res.status}).`
+          );
+          return;
+        }
+        setConnectionsData({
+          followers: (data.followers as BanTargetUser[]) || [],
+          following: (data.following as BanTargetUser[]) || [],
+          restricted: (data.restricted as BanTargetUser[]) || [],
+        });
+      } catch {
+        setConnectionsError('Network error while loading user connections.');
+      } finally {
+        setConnectionsLoading(false);
+      }
+    },
+    [token, isSubnocte, users, getAuthHeaders, clearToken]
+  );
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -924,7 +999,18 @@ export const AdminView: React.FC<AdminViewProps> = ({
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
+                    <div className="flex flex-wrap items-center gap-2 shrink-0 self-end sm:self-center">
+                      {isSubnocte && (
+                        <button
+                          type="button"
+                          onClick={() => openConnectionsModal(user)}
+                          className="min-h-[40px] px-3.5 py-2 rounded-xl border border-black/[0.1] bg-[#F5F5F7] hover:bg-black/[0.08] text-[#0A0A0A] text-xs font-medium inline-flex items-center gap-1.5 transition-colors"
+                        >
+                          <Users className="w-3.5 h-3.5" />
+                          <span>Connections</span>
+                        </button>
+                      )}
+
                       {activeBan && (
                         <button
                           type="button"
@@ -1183,6 +1269,176 @@ export const AdminView: React.FC<AdminViewProps> = ({
                 >
                   Got it
                 </button>
+              </div>
+            </div>
+          </div>
+        </ModalPortal>
+      )}
+
+      {connectionsUser && isSubnocte && (
+        <ModalPortal>
+          <div
+            className="fixed inset-0 z-50 bg-black/40 backdrop-blur-sm flex items-center justify-center p-4 animate-modal-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`${connectionsUser.username} connections`}
+            onClick={() => setConnectionsUser(null)}
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-lg bg-white border border-black/[0.08] rounded-3xl p-6 shadow-2xl space-y-5 animate-modal-pop max-h-[85vh] flex flex-col"
+            >
+              <div className="flex items-center justify-between gap-3 shrink-0">
+                <div className="flex items-center gap-3 min-w-0">
+                  {connectionsUser.avatar_url ? (
+                    <img
+                      src={connectionsUser.avatar_url}
+                      alt={connectionsUser.name}
+                      referrerPolicy="no-referrer"
+                      className="w-10 h-10 rounded-full object-cover border border-black/[0.08] shrink-0"
+                    />
+                  ) : (
+                    <div className="w-10 h-10 rounded-full bg-[#0A0A0A] text-white text-xs font-medium flex items-center justify-center shrink-0">
+                      {getInitials(connectionsUser.name)}
+                    </div>
+                  )}
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <h2 className="text-base font-semibold tracking-tight text-[#0A0A0A] truncate">
+                        {connectionsUser.name}
+                      </h2>
+                      <VerifiedBadge
+                        username={connectionsUser.username}
+                        isVerified={connectionsUser.is_verified}
+                      />
+                    </div>
+                    <p className="text-xs text-[#737373] truncate">
+                      @{connectionsUser.username} · Connections
+                    </p>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setConnectionsUser(null)}
+                  aria-label="Close connections modal"
+                  className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-full hover:bg-[#F5F5F7] transition-colors shrink-0"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="shrink-0">
+                <SlidingTabs
+                  value={connectionsTab}
+                  onChange={setConnectionsTab}
+                  fullWidth
+                  items={[
+                    {
+                      id: 'followers',
+                      label: `Followers (${connectionsData.followers.length})`,
+                    },
+                    {
+                      id: 'following',
+                      label: `Following (${connectionsData.following.length})`,
+                    },
+                    {
+                      id: 'restricted',
+                      label: `Restricted (${connectionsData.restricted.length})`,
+                    },
+                  ]}
+                />
+              </div>
+
+              {connectionsError && (
+                <div className="p-3 rounded-2xl bg-red-50 border border-red-200 text-xs text-red-700 shrink-0">
+                  {connectionsError}
+                </div>
+              )}
+
+              <div className="overflow-y-auto min-h-[180px] pr-1 -mr-1 flex-1">
+                {connectionsLoading ? (
+                  <div className="space-y-2.5 animate-pulse">
+                    {[1, 2, 3, 4].map((i) => (
+                      <div key={i} className="h-14 rounded-2xl bg-[#F5F5F7]" />
+                    ))}
+                  </div>
+                ) : (
+                  <div key={connectionsTab} className="animate-tab-panel">
+                    {(() => {
+                      const list =
+                        connectionsTab === 'followers'
+                          ? connectionsData.followers
+                          : connectionsTab === 'following'
+                          ? connectionsData.following
+                          : connectionsData.restricted;
+
+                      if (list.length === 0) {
+                        return (
+                          <div className="py-12 text-center rounded-2xl border border-black/[0.06] bg-[#FAFAFA]">
+                            <p className="text-xs text-[#737373]">
+                              {connectionsTab === 'followers'
+                                ? 'No followers.'
+                                : connectionsTab === 'following'
+                                ? 'Not following anyone.'
+                                : 'No restricted users.'}
+                            </p>
+                          </div>
+                        );
+                      }
+
+                      return (
+                        <div className="divide-y divide-black/[0.06] border border-black/[0.08] rounded-2xl overflow-hidden">
+                          {list.map((entry) => (
+                            <div
+                              key={entry.id}
+                              className="px-3.5 py-2.5 flex items-center justify-between gap-3 bg-white"
+                            >
+                              <div className="flex items-center gap-3 min-w-0">
+                                {entry.avatar_url ? (
+                                  <img
+                                    src={entry.avatar_url}
+                                    alt={entry.name}
+                                    referrerPolicy="no-referrer"
+                                    className="w-9 h-9 rounded-full object-cover border border-black/[0.08] shrink-0"
+                                  />
+                                ) : (
+                                  <div className="w-9 h-9 rounded-full bg-[#0A0A0A] text-white text-[11px] font-medium flex items-center justify-center shrink-0">
+                                    {getInitials(entry.name)}
+                                  </div>
+                                )}
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1">
+                                    <span className="text-sm font-medium text-[#0A0A0A] truncate">
+                                      {entry.name}
+                                    </span>
+                                    <VerifiedBadge
+                                      username={entry.username}
+                                      isVerified={entry.is_verified}
+                                    />
+                                  </div>
+                                  <p className="text-xs text-[#737373] truncate">
+                                    @{entry.username}
+                                  </p>
+                                </div>
+                              </div>
+
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  openConnectionsModal(entry, connectionsTab)
+                                }
+                                className="min-h-[34px] px-3 py-1.5 rounded-xl bg-[#F5F5F7] hover:bg-black/[0.08] text-xs font-medium text-[#0A0A0A] shrink-0 transition-colors"
+                              >
+                                Inspect
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      );
+                    })()}
+                  </div>
+                )}
               </div>
             </div>
           </div>
