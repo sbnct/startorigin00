@@ -195,7 +195,7 @@ async function startServer() {
         .limit(250);
 
       if (!actor.isSubnocte) {
-        photosQuery = photosQuery.neq('privacy', 'followers');
+        photosQuery = photosQuery.in('privacy', ['public', 'unlisted']);
       }
 
       const { data: photos, error } = await photosQuery;

@@ -527,7 +527,12 @@ export const AdminView: React.FC<AdminViewProps> = ({
 
   const visiblePhotos = useMemo(() => {
     if (isSubnocte) return photos;
-    return photos.filter((p) => p.privacy !== 'followers');
+    return photos.filter(
+      (p) =>
+        p.privacy !== 'followers' &&
+        p.privacy !== 'limited' &&
+        p.privacy !== 'private'
+    );
   }, [photos, isSubnocte]);
 
   const filteredPhotos = useMemo(() => {
@@ -649,7 +654,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
                 {visiblePhotos.length} {visiblePhotos.length === 1 ? 'post' : 'posts'} · {users.length}{' '}
                 {users.length === 1 ? 'user' : 'users'}
                 {bannedUsersCount > 0 ? ` · ${bannedUsersCount} banned` : ''}
-                {!isSubnocte ? ' · Followers-only posts hidden' : ''}
+                {!isSubnocte ? ' · Restricted posts hidden' : ''}
               </p>
             </div>
           </div>
