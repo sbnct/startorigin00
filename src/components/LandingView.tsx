@@ -331,9 +331,14 @@ export const LandingView: React.FC<LandingViewProps> = ({
         <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-6">
           <a
             href="#top"
-            className="text-base font-semibold tracking-tight text-[#0A0A0A] whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-2 text-base font-semibold tracking-tight text-[#0A0A0A] whitespace-nowrap shrink-0"
           >
-            StartOrigin
+            <img
+              src="/pwa-192x192.png"
+              alt=""
+              className="w-6 h-6 rounded-md object-cover shrink-0"
+            />
+            <span>StartOrigin</span>
           </a>
 
           <nav

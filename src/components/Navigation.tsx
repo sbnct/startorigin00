@@ -116,8 +116,13 @@ export const Navigation: React.FC<NavigationProps> = ({
               <button
                 type="button"
                 onClick={() => (onBrandClick ? onBrandClick() : onSelectTab('feed'))}
-                className="text-left py-1 focus-visible:outline-2 focus-visible:outline-black rounded-lg"
+                className="flex items-center gap-2.5 text-left py-1 focus-visible:outline-2 focus-visible:outline-black rounded-lg"
               >
+                <img
+                  src="/pwa-192x192.png"
+                  alt=""
+                  className="w-7 h-7 rounded-lg object-cover shrink-0"
+                />
                 <span className="text-xl font-semibold tracking-tight text-[#0A0A0A] whitespace-nowrap">
                   StartOrigin
                 </span>
