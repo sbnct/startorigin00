@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import { CinemaPhoto, PhotoWithAuthor, Profile } from '../types';
+import { supabase } from '../lib/supabase';
 import { formatDate, getInitials } from '../lib/utils';
 import { ResilientImage } from './ResilientImage';
 import { VerifiedBadge } from './VerifiedBadge';
@@ -102,6 +103,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
   const [authLoading, setAuthLoading] = useState(false);
 
   const [isSubnocte, setIsSubnocte] = useState(false);
+  const [actorResolved, setActorResolved] = useState(false);
   const [adminTab, setAdminTab] = useState<AdminTab>('posts');
   const [photos, setPhotos] = useState<PhotoWithAuthor[]>([]);
   const [users, setUsers] = useState<Profile[]>([]);
@@ -141,6 +143,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
   const clearToken = useCallback(() => {
     setToken(null);
     setIsSubnocte(false);
+    setActorResolved(false);
     try {
       sessionStorage.removeItem(ADMIN_TOKEN_STORAGE_KEY);
     } catch {
@@ -148,8 +151,28 @@ export const AdminView: React.FC<AdminViewProps> = ({
     }
   }, []);
 
+  const getFreshSupabaseToken = useCallback(async (): Promise<string | null> => {
+    try {
+      const { data } = await supabase.auth.getSession();
+      const active = data.session;
+      if (active?.access_token) {
+        const expiresAtMs = (active.expires_at || 0) * 1000;
+        if (expiresAtMs > 0 && expiresAtMs < Date.now() + 30_000) {
+          const { data: refreshed } = await supabase.auth.refreshSession();
+          if (refreshed.session?.access_token) {
+            return refreshed.session.access_token;
+          }
+        }
+        return active.access_token;
+      }
+    } catch {
+      // fall back to prop
+    }
+    return supabaseAccessToken || null;
+  }, [supabaseAccessToken]);
+
   const getAuthHeaders = useCallback(
-    (includeJson = false): Record<string, string> => {
+    async (includeJson = false): Promise<Record<string, string>> => {
       const headers: Record<string, string> = {};
       if (includeJson) {
         headers['Content-Type'] = 'application/json';
@@ -157,12 +180,13 @@ export const AdminView: React.FC<AdminViewProps> = ({
       if (token) {
         headers.Authorization = `Bearer ${token}`;
       }
-      if (supabaseAccessToken) {
-        headers['X-Supabase-Token'] = supabaseAccessToken;
+      const liveJwt = await getFreshSupabaseToken();
+      if (liveJwt) {
+        headers['X-Supabase-Token'] = liveJwt;
       }
       return headers;
     },
-    [token, supabaseAccessToken]
+    [token, getFreshSupabaseToken]
   );
 
   const loadPhotos = useCallback(async () => {
@@ -170,8 +194,9 @@ export const AdminView: React.FC<AdminViewProps> = ({
     setLoadingPhotos(true);
     setError(null);
     try {
+      const headers = await getAuthHeaders();
       const res = await fetch('/api/admin/photos', {
-        headers: getAuthHeaders(),
+        headers,
       });
       if (res.status === 401) {
         clearToken();
@@ -184,6 +209,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
         return;
       }
       setIsSubnocte(data.isSubnocte === true);
+      setActorResolved(true);
       setPhotos((data.photos as PhotoWithAuthor[]) || []);
     } catch {
       setError('Network error while loading posts.');
@@ -196,8 +222,9 @@ export const AdminView: React.FC<AdminViewProps> = ({
     if (!token) return;
     setLoadingUsers(true);
     try {
+      const headers = await getAuthHeaders();
       const res = await fetch('/api/admin/users', {
-        headers: getAuthHeaders(),
+        headers,
       });
       if (res.status === 401) {
         clearToken();
@@ -211,6 +238,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
       }
       if (typeof data.isSubnocte === 'boolean') {
         setIsSubnocte(data.isSubnocte);
+        setActorResolved(true);
       }
       setUsers((data.users as Profile[]) || []);
     } catch {
@@ -272,10 +300,11 @@ export const AdminView: React.FC<AdminViewProps> = ({
       setConnectionsData({ followers: [], following: [], restricted: [] });
 
       try {
+        const headers = await getAuthHeaders();
         const res = await fetch(
           `/api/admin/users?connectionsFor=${encodeURIComponent(existing.id)}`,
           {
-            headers: getAuthHeaders(),
+            headers,
           }
         );
         if (res.status === 401) {
@@ -351,9 +380,10 @@ export const AdminView: React.FC<AdminViewProps> = ({
     setError(null);
     setNotice(null);
     try {
+      const headers = await getAuthHeaders();
       const res = await fetch(`/api/admin/photos/${encodeURIComponent(photo.id)}`, {
         method: 'DELETE',
-        headers: getAuthHeaders(),
+        headers,
       });
       if (res.status === 401) {
         clearToken();
@@ -435,9 +465,10 @@ export const AdminView: React.FC<AdminViewProps> = ({
     setError(null);
     setNotice(null);
     try {
+      const headers = await getAuthHeaders(true);
       const res = await fetch('/api/admin/users', {
         method: 'POST',
-        headers: getAuthHeaders(true),
+        headers,
         body: JSON.stringify({
           userId: banModalUser.id,
           permanent,
@@ -482,9 +513,10 @@ export const AdminView: React.FC<AdminViewProps> = ({
     setError(null);
     setNotice(null);
     try {
+      const headers = await getAuthHeaders(true);
       const res = await fetch('/api/admin/users', {
         method: 'POST',
-        headers: getAuthHeaders(true),
+        headers,
         body: JSON.stringify({
           userId: targetUser.id,
           unban: true,
@@ -643,7 +675,9 @@ export const AdminView: React.FC<AdminViewProps> = ({
                       : 'bg-[#F5F5F7] text-[#737373] border-black/[0.08]'
                   }`}
                 >
-                  {isSubnocte
+                  {!actorResolved
+                    ? 'Verifying access...'
+                    : isSubnocte
                     ? '@subnocte · Owner'
                     : currentUserUsername
                     ? `@${currentUserUsername} · View Only`

@@ -24,11 +24,18 @@ function getTokenSecret(): Buffer {
     .digest();
 }
 
-function getSupabaseAdmin() {
-  const supabaseUrl =
+function getSupabaseUrl(): string {
+  return (
     process.env.SUPABASE_URL ||
     process.env.VITE_SUPABASE_URL ||
-    'https://axjxtwdmngewjksgfbtj.supabase.co';
+    'https://axjxtwdmngewjksgfbtj.supabase.co'
+  )
+    .trim()
+    .replace(/\/+$/, '');
+}
+
+function getSupabaseAdmin() {
+  const supabaseUrl = getSupabaseUrl();
   const secretKey = process.env.SUPABASE_SECRET_KEY;
 
   if (!supabaseUrl || !secretKey) {
@@ -121,19 +128,58 @@ async function resolveAdminActor(req: Request): Promise<AdminActor> {
 
   try {
     const supabaseAdmin = getSupabaseAdmin();
+    let verifiedUser: {
+      id: string;
+      user_metadata?: Record<string, unknown>;
+    } | null = null;
+
     const { data, error } = await supabaseAdmin.auth.getUser(supabaseToken);
-    if (error || !data?.user) {
+    if (!error && data?.user) {
+      verifiedUser = data.user;
+    } else {
+      const publicKey = (
+        process.env.VITE_SUPABASE_ANON_KEY ||
+        process.env.SUPABASE_ANON_KEY ||
+        'sb_publishable__oMGtli9Ka5-q7og-WOE5g_W2_8vF4T'
+      ).trim();
+      const userRes = await fetch(`${getSupabaseUrl()}/auth/v1/user`, {
+        headers: {
+          apikey: publicKey,
+          Authorization: `Bearer ${supabaseToken}`,
+        },
+      });
+      if (userRes.ok) {
+        const userJson = (await userRes.json()) as {
+          id?: string;
+          user_metadata?: Record<string, unknown>;
+        };
+        if (userJson?.id) {
+          verifiedUser = {
+            id: userJson.id,
+            user_metadata: userJson.user_metadata,
+          };
+        }
+      }
+    }
+
+    if (!verifiedUser?.id) {
       return { isSubnocte: false, username: null };
     }
 
     const { data: profile } = await supabaseAdmin
       .from('profiles')
       .select('username')
-      .eq('id', data.user.id)
+      .eq('id', verifiedUser.id)
       .maybeSingle();
 
+    const metaUsername =
+      typeof verifiedUser.user_metadata?.username === 'string'
+        ? verifiedUser.user_metadata.username
+        : null;
     const username =
-      typeof profile?.username === 'string' ? profile.username : null;
+      typeof profile?.username === 'string' && profile.username.trim()
+        ? profile.username
+        : metaUsername;
     const isSubnocte = Boolean(
       username && username.trim().toLowerCase() === 'subnocte'
     );
