@@ -34,6 +34,29 @@ function getSupabaseUrl(): string {
     .replace(/\/+$/, '');
 }
 
+function isNonJwtSupabaseKey(token: string): boolean {
+  return token.startsWith('sb_publishable_') || token.startsWith('sb_secret_');
+}
+
+function createSupabaseSafeFetch(apiKey: string): typeof fetch {
+  return (input, init) => {
+    const headers = new Headers(
+      init?.headers || (input instanceof Request ? input.headers : undefined)
+    );
+    if (!headers.has('apikey')) {
+      headers.set('apikey', apiKey);
+    }
+    const authHeader = headers.get('Authorization');
+    if (authHeader && /^Bearer\s+/i.test(authHeader)) {
+      const bearerValue = authHeader.replace(/^Bearer\s+/i, '').trim();
+      if (!bearerValue || isNonJwtSupabaseKey(bearerValue)) {
+        headers.delete('Authorization');
+      }
+    }
+    return fetch(input, { ...init, headers });
+  };
+}
+
 function getSupabaseAdmin() {
   const supabaseUrl = getSupabaseUrl();
   const secretKey = process.env.SUPABASE_SECRET_KEY;
@@ -48,6 +71,9 @@ function getSupabaseAdmin() {
     auth: {
       persistSession: false,
       autoRefreshToken: false,
+    },
+    global: {
+      fetch: createSupabaseSafeFetch(secretKey),
     },
   });
 }
@@ -122,7 +148,7 @@ interface AdminActor {
 async function resolveAdminActor(req: Request): Promise<AdminActor> {
   const rawHeader = req.headers['x-supabase-token'];
   const supabaseToken = (Array.isArray(rawHeader) ? rawHeader[0] : rawHeader)?.trim();
-  if (!supabaseToken) {
+  if (!supabaseToken || isNonJwtSupabaseKey(supabaseToken)) {
     return { isSubnocte: false, username: null };
   }
 
