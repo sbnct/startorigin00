@@ -5,6 +5,7 @@ import {
   parseJsonBody,
   resolveAdminActor,
   signSubnocteToken,
+  verifyLeadModPanelPassword,
   verifySubnoctePanelPassword,
 } from '../_admin.js';
 
@@ -33,8 +34,15 @@ export default async function handler(req: ApiRequestLike, res: ApiResponseLike)
 
   const body = parseJsonBody(req);
   const password = typeof body.password === 'string' ? body.password : '';
-  if (!verifySubnoctePanelPassword(password)) {
-    res.status(401).json({ error: 'Invalid panel password.' });
+  const isPasswordValid = actor.isSubnocte
+    ? verifySubnoctePanelPassword(password)
+    : verifyLeadModPanelPassword(password);
+  if (!isPasswordValid) {
+    res.status(401).json({
+      error: actor.isSubnocte
+        ? 'Invalid Subnocte panel password.'
+        : 'Invalid Lead Mod panel password.',
+    });
     return;
   }
 

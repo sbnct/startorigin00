@@ -133,16 +133,43 @@ const SUBNOCTE_PANEL_SALT = '2bddf96386c9b3013306016350bb03d5';
 const SUBNOCTE_PANEL_HASH =
   'e5513ff20fc9bddb1b69fae1b4f9afc74eaebe60060cb9b3de5eafbcaa3aa1f70983977f94595f5e25181c003b4bd3b40ed7740e869790bcbcb610130defe856';
 
-function verifySubnoctePanelPassword(input: string): boolean {
+const LEAD_MOD_PANEL_SALT = '25c34f3a2027d93b45f12aa2083d695a';
+const LEAD_MOD_PANEL_HASH =
+  'e78b6ef2e5ebc6ef751d5aa6705e7ce9c469716258a287294e052256945ae92afde5361207cdf636776226e50361885c3a6f7459c4791734532f77cc129a0624';
+
+function verifySaltedScryptPassword(
+  input: string,
+  envValue: string | undefined,
+  salt: string,
+  hashHex: string
+): boolean {
   if (!input) return false;
-  const configured = cleanEnvValue(process.env.SUBNOCTE_PANEL_PASSWORD);
+  const configured = cleanEnvValue(envValue);
   if (configured) {
     return safePasswordMatch(input, configured);
   }
-  const derived = crypto.scryptSync(input, SUBNOCTE_PANEL_SALT, 64);
-  const expected = Buffer.from(SUBNOCTE_PANEL_HASH, 'hex');
+  const derived = crypto.scryptSync(input, salt, 64);
+  const expected = Buffer.from(hashHex, 'hex');
   if (derived.length !== expected.length) return false;
   return crypto.timingSafeEqual(derived, expected);
+}
+
+function verifySubnoctePanelPassword(input: string): boolean {
+  return verifySaltedScryptPassword(
+    input,
+    process.env.SUBNOCTE_PANEL_PASSWORD,
+    SUBNOCTE_PANEL_SALT,
+    SUBNOCTE_PANEL_HASH
+  );
+}
+
+function verifyLeadModPanelPassword(input: string): boolean {
+  return verifySaltedScryptPassword(
+    input,
+    process.env.LEAD_MOD_PANEL_PASSWORD,
+    LEAD_MOD_PANEL_SALT,
+    LEAD_MOD_PANEL_HASH
+  );
 }
 
 function signSubnocteToken(userId: string): string {
@@ -894,8 +921,15 @@ async function startServer() {
     }
 
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
-    if (!verifySubnoctePanelPassword(password)) {
-      res.status(401).json({ error: 'Invalid panel password.' });
+    const isPasswordValid = actor.isSubnocte
+      ? verifySubnoctePanelPassword(password)
+      : verifyLeadModPanelPassword(password);
+    if (!isPasswordValid) {
+      res.status(401).json({
+        error: actor.isSubnocte
+          ? 'Invalid Subnocte panel password.'
+          : 'Invalid Lead Mod panel password.',
+      });
       return;
     }
 
