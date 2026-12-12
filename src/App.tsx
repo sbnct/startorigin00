@@ -349,6 +349,8 @@ function AppContent() {
       const title =
         record.report_type === 'ban_user'
           ? 'New Ban Report'
+          : record.report_type === 'unban_user'
+          ? 'New Unban Request'
           : 'New Post Delete Report';
       const mod = record.moderator_username || 'moderator';
       const reasonSnippet = (record.reason || '').trim().slice(0, 140);

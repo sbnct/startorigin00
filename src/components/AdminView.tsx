@@ -112,6 +112,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
   const [reportModal, setReportModal] = useState<
     | { type: 'delete_post'; photo: PhotoWithAuthor }
     | { type: 'ban_user'; user: BanTargetUser }
+    | { type: 'unban_user'; user: BanTargetUser }
     | null
   >(null);
   const [reportReason, setReportReason] = useState('');
@@ -376,6 +377,12 @@ export const AdminView: React.FC<AdminViewProps> = ({
     setReportError(null);
   };
 
+  const openReportUnbanModal = (targetUser: BanTargetUser) => {
+    setReportModal({ type: 'unban_user', user: targetUser });
+    setReportReason('');
+    setReportError(null);
+  };
+
   const handleSubmitReport = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!token || !reportModal) return;
@@ -385,6 +392,8 @@ export const AdminView: React.FC<AdminViewProps> = ({
       setReportError(
         reportModal.type === 'delete_post'
           ? 'Please enter the reason for deleting this post.'
+          : reportModal.type === 'unban_user'
+          ? 'Please enter the reason for unbanning this user.'
           : 'Please enter the reason for banning this user.'
       );
       return;
@@ -423,6 +432,12 @@ export const AdminView: React.FC<AdminViewProps> = ({
               targetPhotoId: reportModal.photo.id,
               reason: cleanReason,
             }
+          : reportModal.type === 'unban_user'
+          ? {
+              reportType: 'unban_user',
+              targetUserId: reportModal.user.id,
+              reason: cleanReason,
+            }
           : {
               reportType: 'ban_user',
               targetUserId: reportModal.user.id,
@@ -454,7 +469,11 @@ export const AdminView: React.FC<AdminViewProps> = ({
           : `@${reportModal.user.username}`;
       setReportModal(null);
       setReportReason('');
-      setNotice(`Sent report for ${targetLabel} to @subnocte.`);
+      setNotice(
+        reportModal.type === 'unban_user'
+          ? `Sent unban request for ${targetLabel} to @subnocte.`
+          : `Sent report for ${targetLabel} to @subnocte.`
+      );
     } catch {
       setReportError('Network error while sending report.');
     } finally {
@@ -596,7 +615,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
   const handleUnbanUser = async (targetUser: BanTargetUser) => {
     if (!token) return;
     if (!isSubnocte) {
-      openReportBanModal(targetUser);
+      openReportUnbanModal(targetUser);
       return;
     }
     setBanBusyId(targetUser.id);
@@ -991,7 +1010,18 @@ export const AdminView: React.FC<AdminViewProps> = ({
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
+                      <div className="flex flex-wrap items-center gap-2 shrink-0 self-end sm:self-center">
+                        {author && !isConfirming && authorBanned && !isSubnocte && (
+                          <button
+                            type="button"
+                            onClick={() => openReportUnbanModal(author)}
+                            className="min-h-[40px] px-3 py-2 rounded-xl border border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 text-xs font-medium inline-flex items-center gap-1.5 transition-colors"
+                          >
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            <span>Request Unban</span>
+                          </button>
+                        )}
+
                         {author && !isConfirming && (
                           <button
                             type="button"
@@ -1140,15 +1170,25 @@ export const AdminView: React.FC<AdminViewProps> = ({
                         </button>
                       )}
 
-                      {isSubnocte && activeBan && (
+                      {activeBan && (
                         <button
                           type="button"
                           disabled={busy}
-                          onClick={() => handleUnbanUser(user)}
+                          onClick={() =>
+                            isSubnocte
+                              ? handleUnbanUser(user)
+                              : openReportUnbanModal(user)
+                          }
                           className="min-h-[40px] px-3.5 py-2 rounded-xl border border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 text-xs font-medium inline-flex items-center gap-1.5 transition-colors disabled:opacity-50"
                         >
                           <CheckCircle2 className="w-3.5 h-3.5" />
-                          <span>{busy ? 'Updating...' : 'Unban'}</span>
+                          <span>
+                            {busy
+                              ? 'Updating...'
+                              : isSubnocte
+                              ? 'Unban'
+                              : 'Request Unban'}
+                          </span>
                         </button>
                       )}
 
@@ -1328,9 +1368,17 @@ export const AdminView: React.FC<AdminViewProps> = ({
             >
               <div className="flex items-start justify-between gap-3">
                 <div className="flex items-center gap-3">
-                  <div className="w-10 h-10 rounded-2xl bg-[#0A0A0A] text-white flex items-center justify-center shrink-0">
+                  <div
+                    className={`w-10 h-10 rounded-2xl flex items-center justify-center shrink-0 ${
+                      reportModal.type === 'unban_user'
+                        ? 'bg-emerald-600 text-white'
+                        : 'bg-[#0A0A0A] text-white'
+                    }`}
+                  >
                     {reportModal.type === 'delete_post' ? (
                       <Trash2 className="w-4 h-4" strokeWidth={1.75} />
+                    ) : reportModal.type === 'unban_user' ? (
+                      <CheckCircle2 className="w-4 h-4" strokeWidth={1.75} />
                     ) : (
                       <Ban className="w-4 h-4" strokeWidth={1.75} />
                     )}
@@ -1339,10 +1387,12 @@ export const AdminView: React.FC<AdminViewProps> = ({
                     <h2 className="text-base font-semibold tracking-tight text-[#0A0A0A]">
                       {reportModal.type === 'delete_post'
                         ? 'Request Post Deletion'
+                        : reportModal.type === 'unban_user'
+                        ? 'Request User Unban'
                         : 'Request User Ban'}
                     </h2>
                     <p className="text-xs text-[#737373]">
-                      Send report directly to @subnocte
+                      Send request directly to @subnocte
                     </p>
                   </div>
                 </div>
@@ -1480,6 +1530,8 @@ export const AdminView: React.FC<AdminViewProps> = ({
                   <label className="block text-xs font-medium text-[#0A0A0A] mb-1.5">
                     {reportModal.type === 'delete_post'
                       ? 'Reason for deleting'
+                      : reportModal.type === 'unban_user'
+                      ? 'Reason for unbanning'
                       : 'Reason for banning'}
                   </label>
                   <textarea
@@ -1491,6 +1543,8 @@ export const AdminView: React.FC<AdminViewProps> = ({
                     placeholder={
                       reportModal.type === 'delete_post'
                         ? 'Explain why this post should be deleted...'
+                        : reportModal.type === 'unban_user'
+                        ? 'Explain why this user should be unbanned...'
                         : 'Explain why this user should be banned...'
                     }
                     autoFocus

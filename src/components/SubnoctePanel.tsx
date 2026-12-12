@@ -4,6 +4,7 @@ import {
   Bell,
   BellOff,
   Check,
+  CheckCircle2,
   Clock,
   ExternalLink,
   Eye,
@@ -323,6 +324,12 @@ export const SubnoctePanel: React.FC<SubnoctePanelProps> = ({
           `Accepted report — deleted "${
             report.target_photo?.title || report.photo_snapshot?.title || 'post'
           }".`
+        );
+      } else if (report.report_type === 'unban_user') {
+        setNotice(
+          `Accepted request — unbanned @${
+            report.target_user?.username || 'user'
+          }.`
         );
       } else {
         setNotice(
@@ -674,7 +681,7 @@ export const SubnoctePanel: React.FC<SubnoctePanelProps> = ({
               </p>
               <p className="text-xs text-[#737373]">
                 {activeTab === 'pending'
-                  ? 'Moderator requests to delete posts or ban users will appear here.'
+                  ? 'Moderator requests to delete posts, ban users, or unban users will appear here.'
                   : 'Accepted and declined reports appear here.'}
               </p>
             </div>
@@ -682,6 +689,8 @@ export const SubnoctePanel: React.FC<SubnoctePanelProps> = ({
             <div className="space-y-4">
               {displayedReports.map((report) => {
                 const isDeletePost = report.report_type === 'delete_post';
+                const isBanUser = report.report_type === 'ban_user';
+                const isUnbanUser = report.report_type === 'unban_user';
                 const isPending = report.status === 'pending';
                 const busy = busyReportId === report.id;
                 const photoPreview = report.target_photo || report.photo_snapshot;
@@ -698,20 +707,28 @@ export const SubnoctePanel: React.FC<SubnoctePanelProps> = ({
                           className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium border ${
                             isDeletePost
                               ? 'bg-red-50 border-red-200 text-red-700'
+                              : isUnbanUser
+                              ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
                               : 'bg-amber-50 border-amber-200 text-amber-800'
                           }`}
                         >
                           {isDeletePost ? (
                             <Trash2 className="w-3 h-3" />
+                          ) : isUnbanUser ? (
+                            <CheckCircle2 className="w-3 h-3" />
                           ) : (
                             <Ban className="w-3 h-3" />
                           )}
                           <span>
-                            {isDeletePost ? 'Delete Post' : 'Ban User'}
+                            {isDeletePost
+                              ? 'Delete Post'
+                              : isUnbanUser
+                              ? 'Unban User'
+                              : 'Ban User'}
                           </span>
                         </span>
 
-                        {!isDeletePost && (
+                        {isBanUser && (
                           <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[#F5F5F7] text-[#0A0A0A] text-[11px] font-medium">
                             <Clock className="w-3 h-3" />
                             <span>
@@ -862,7 +879,11 @@ export const SubnoctePanel: React.FC<SubnoctePanelProps> = ({
                               type="button"
                               disabled={busy}
                               onClick={() => handleDecision(report, 'accept')}
-                              className="min-h-[40px] px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-medium inline-flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                              className={`min-h-[40px] px-4 py-2 rounded-xl text-white text-xs font-medium inline-flex items-center gap-1.5 transition-colors disabled:opacity-50 ${
+                                isUnbanUser
+                                  ? 'bg-emerald-600 hover:bg-emerald-700'
+                                  : 'bg-red-600 hover:bg-red-700'
+                              }`}
                             >
                               <Check className="w-3.5 h-3.5" />
                               <span>
@@ -870,6 +891,8 @@ export const SubnoctePanel: React.FC<SubnoctePanelProps> = ({
                                   ? 'Applying...'
                                   : isDeletePost
                                   ? 'Accept & Delete'
+                                  : isUnbanUser
+                                  ? 'Accept & Unban'
                                   : 'Accept & Ban'}
                               </span>
                             </button>

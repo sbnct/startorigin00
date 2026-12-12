@@ -100,7 +100,7 @@ export interface CinemaPhoto {
   subtitle?: string;
 }
 
-export type ModerationReportType = 'delete_post' | 'ban_user';
+export type ModerationReportType = 'delete_post' | 'ban_user' | 'unban_user';
 export type ModerationReportStatus = 'pending' | 'accepted' | 'declined';
 
 export interface ModerationReportPhotoSnapshot {

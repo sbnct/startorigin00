@@ -252,9 +252,12 @@ export default async function handler(req: ApiRequestLike, res: ApiResponseLike)
 
     const actor = await resolveAdminActor(req);
     const body = parseJsonBody(req);
-    const reportType = body.reportType === 'delete_post' || body.reportType === 'ban_user'
-      ? body.reportType
-      : null;
+    const reportType =
+      body.reportType === 'delete_post' ||
+      body.reportType === 'ban_user' ||
+      body.reportType === 'unban_user'
+        ? body.reportType
+        : null;
     const reason =
       typeof body.reason === 'string' ? body.reason.trim().slice(0, 500) : '';
 
@@ -336,7 +339,7 @@ export default async function handler(req: ApiRequestLike, res: ApiResponseLike)
 
       const { data: targetUser, error: userErr } = await supabaseAdmin
         .from('profiles')
-        .select('id, username')
+        .select('id, username, banned_until')
         .eq('id', targetUserId)
         .maybeSingle();
 
@@ -348,6 +351,40 @@ export default async function handler(req: ApiRequestLike, res: ApiResponseLike)
         res.status(404).json({ error: 'User not found.' });
         return;
       }
+
+      if (reportType === 'unban_user') {
+        const bannedUntilTs = targetUser.banned_until
+          ? new Date(targetUser.banned_until).getTime()
+          : 0;
+        if (!Number.isFinite(bannedUntilTs) || bannedUntilTs <= Date.now()) {
+          res.status(400).json({ error: 'This user is not currently banned.' });
+          return;
+        }
+
+        const { data: inserted, error: insertErr } = await supabaseAdmin
+          .from('moderation_reports')
+          .insert({
+            report_type: 'unban_user',
+            status: 'pending',
+            reason,
+            moderator_username: moderatorUsername,
+            moderator_user_id: actor.userId,
+            target_user_id: targetUser.id,
+            ban_duration_hours: null,
+            ban_permanent: false,
+          })
+          .select('*')
+          .single();
+
+        if (insertErr) {
+          handleReportsDbError(res, insertErr);
+          return;
+        }
+
+        res.status(201).json({ report: inserted });
+        return;
+      }
+
       if (targetUser.username.trim().toLowerCase() === 'subnocte') {
         res.status(400).json({ error: 'Cannot create a ban report for @subnocte.' });
         return;
@@ -553,6 +590,45 @@ export default async function handler(req: ApiRequestLike, res: ApiResponseLike)
         const { error: authErr } = await supabaseAdmin.auth.admin.updateUserById(
           targetUserId,
           { ban_duration: authBanDuration }
+        );
+        if (authErr) {
+          res.status(500).json({ error: authErr.message });
+          return;
+        }
+      } else if (reportRow.report_type === 'unban_user') {
+        const targetUserId = reportRow.target_user_id;
+        if (!targetUserId) {
+          res.status(400).json({ error: 'Report has no target user.' });
+          return;
+        }
+
+        const { data: targetProfile } = await supabaseAdmin
+          .from('profiles')
+          .select('id')
+          .eq('id', targetUserId)
+          .maybeSingle();
+
+        if (!targetProfile) {
+          res.status(404).json({ error: 'Target user not found.' });
+          return;
+        }
+
+        const { error: profErr } = await supabaseAdmin
+          .from('profiles')
+          .update({
+            banned_until: null,
+            ban_reason: '',
+          })
+          .eq('id', targetUserId);
+
+        if (profErr) {
+          res.status(500).json({ error: profErr.message });
+          return;
+        }
+
+        const { error: authErr } = await supabaseAdmin.auth.admin.updateUserById(
+          targetUserId,
+          { ban_duration: 'none' }
         );
         if (authErr) {
           res.status(500).json({ error: authErr.message });

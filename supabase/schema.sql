@@ -870,7 +870,7 @@ $$;
 -- 9. Moderation Reports (Moderator -> @subnocte review queue)
 CREATE TABLE IF NOT EXISTS public.moderation_reports (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  report_type text NOT NULL CHECK (report_type IN ('delete_post', 'ban_user')),
+  report_type text NOT NULL CHECK (report_type IN ('delete_post', 'ban_user', 'unban_user')),
   status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'accepted', 'declined')),
   reason text NOT NULL DEFAULT '',
   moderator_username text NOT NULL DEFAULT 'Moderator',
@@ -884,6 +884,12 @@ CREATE TABLE IF NOT EXISTS public.moderation_reports (
   resolved_at timestamptz,
   created_at timestamptz NOT NULL DEFAULT now()
 );
+
+ALTER TABLE public.moderation_reports
+  DROP CONSTRAINT IF EXISTS moderation_reports_report_type_check;
+ALTER TABLE public.moderation_reports
+  ADD CONSTRAINT moderation_reports_report_type_check
+  CHECK (report_type IN ('delete_post', 'ban_user', 'unban_user'));
 
 CREATE INDEX IF NOT EXISTS moderation_reports_status_created_idx
   ON public.moderation_reports (status, created_at DESC);
