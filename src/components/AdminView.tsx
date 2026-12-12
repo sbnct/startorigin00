@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeft,
   Ban,
-  Camera,
   CheckCircle2,
   Clock,
   Lock,
@@ -91,13 +90,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
   supabaseAccessToken = null,
   currentUserUsername = null,
 }) => {
-  const [token, setToken] = useState<string | null>(() => {
-    try {
-      return sessionStorage.getItem(ADMIN_TOKEN_STORAGE_KEY);
-    } catch {
-      return null;
-    }
-  });
+  const [token, setToken] = useState<string | null>(null);
   const [password, setPassword] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
   const [authLoading, setAuthLoading] = useState(false);
@@ -115,9 +108,18 @@ export const AdminView: React.FC<AdminViewProps> = ({
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [restrictedDeletePhoto, setRestrictedDeletePhoto] =
-    useState<PhotoWithAuthor | null>(null);
-  const [restrictedNotice, setRestrictedNotice] = useState<string | null>(null);
+
+  const [reportModal, setReportModal] = useState<
+    | { type: 'delete_post'; photo: PhotoWithAuthor }
+    | { type: 'ban_user'; user: BanTargetUser }
+    | null
+  >(null);
+  const [reportReason, setReportReason] = useState('');
+  const [reportBanPreset, setReportBanPreset] = useState<BanPreset>('24h');
+  const [reportCustomValue, setReportCustomValue] = useState('12');
+  const [reportCustomUnit, setReportCustomUnit] = useState<CustomUnit>('hours');
+  const [reportError, setReportError] = useState<string | null>(null);
+  const [reportSubmitting, setReportSubmitting] = useState(false);
 
   const [banModalUser, setBanModalUser] = useState<BanTargetUser | null>(null);
   const [banPreset, setBanPreset] = useState<BanPreset>('24h');
@@ -139,6 +141,14 @@ export const AdminView: React.FC<AdminViewProps> = ({
     following: [],
     restricted: [],
   });
+
+  useEffect(() => {
+    try {
+      sessionStorage.removeItem(ADMIN_TOKEN_STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+  }, []);
 
   const clearToken = useCallback(() => {
     setToken(null);
@@ -260,31 +270,19 @@ export const AdminView: React.FC<AdminViewProps> = ({
   }, [token, refreshAll]);
 
   useEffect(() => {
-    if (
-      !banModalUser &&
-      !restrictedDeletePhoto &&
-      !restrictedNotice &&
-      !connectionsUser
-    ) {
+    if (!banModalUser && !reportModal && !connectionsUser) {
       return;
     }
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !banBusyId) {
+      if (e.key === 'Escape' && !banBusyId && !reportSubmitting) {
         setBanModalUser(null);
-        setRestrictedDeletePhoto(null);
-        setRestrictedNotice(null);
+        setReportModal(null);
         setConnectionsUser(null);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [
-    banModalUser,
-    restrictedDeletePhoto,
-    restrictedNotice,
-    connectionsUser,
-    banBusyId,
-  ]);
+  }, [banModalUser, reportModal, connectionsUser, banBusyId, reportSubmitting]);
 
   const openConnectionsModal = useCallback(
     async (
@@ -356,11 +354,6 @@ export const AdminView: React.FC<AdminViewProps> = ({
       }
       setToken(data.token);
       setPassword('');
-      try {
-        sessionStorage.setItem(ADMIN_TOKEN_STORAGE_KEY, data.token);
-      } catch {
-        // ignore
-      }
     } catch {
       setAuthError('Unable to reach server.');
     } finally {
@@ -368,11 +361,112 @@ export const AdminView: React.FC<AdminViewProps> = ({
     }
   };
 
+  const openReportDeleteModal = (photo: PhotoWithAuthor) => {
+    setReportModal({ type: 'delete_post', photo });
+    setReportReason('');
+    setReportError(null);
+  };
+
+  const openReportBanModal = (targetUser: BanTargetUser) => {
+    setReportModal({ type: 'ban_user', user: targetUser });
+    setReportReason('');
+    setReportBanPreset('24h');
+    setReportCustomValue('12');
+    setReportCustomUnit('hours');
+    setReportError(null);
+  };
+
+  const handleSubmitReport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!token || !reportModal) return;
+
+    const cleanReason = reportReason.trim();
+    if (!cleanReason) {
+      setReportError(
+        reportModal.type === 'delete_post'
+          ? 'Please enter the reason for deleting this post.'
+          : 'Please enter the reason for banning this user.'
+      );
+      return;
+    }
+
+    let permanent = false;
+    let durationHours: number | undefined;
+    if (reportModal.type === 'ban_user') {
+      permanent = reportBanPreset === 'permanent';
+      if (!permanent) {
+        if (reportBanPreset === 'custom') {
+          const numeric = Number(reportCustomValue);
+          if (!Number.isFinite(numeric) || numeric <= 0) {
+            setReportError('Enter a valid custom ban duration.');
+            return;
+          }
+          durationHours = reportCustomUnit === 'days' ? numeric * 24 : numeric;
+        } else {
+          durationHours =
+            BAN_PRESET_OPTIONS.find((opt) => opt.id === reportBanPreset)?.hours || 24;
+        }
+      }
+    }
+
+    setReportSubmitting(true);
+    setReportError(null);
+    setError(null);
+    setNotice(null);
+
+    try {
+      const headers = await getAuthHeaders(true);
+      const payload =
+        reportModal.type === 'delete_post'
+          ? {
+              reportType: 'delete_post',
+              targetPhotoId: reportModal.photo.id,
+              reason: cleanReason,
+            }
+          : {
+              reportType: 'ban_user',
+              targetUserId: reportModal.user.id,
+              reason: cleanReason,
+              permanent,
+              durationHours: permanent ? undefined : durationHours,
+            };
+
+      const res = await fetch('/api/admin/reports', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+      });
+      if (res.status === 401) {
+        clearToken();
+        setReportModal(null);
+        setAuthError('Session expired. Enter admin password again.');
+        return;
+      }
+      const data = await readJsonSafe(res);
+      if (!res.ok) {
+        setReportError(data.error || `Failed to send report (HTTP ${res.status}).`);
+        return;
+      }
+
+      const targetLabel =
+        reportModal.type === 'delete_post'
+          ? `post "${reportModal.photo.title}"`
+          : `@${reportModal.user.username}`;
+      setReportModal(null);
+      setReportReason('');
+      setNotice(`Sent report for ${targetLabel} to @subnocte.`);
+    } catch {
+      setReportError('Network error while sending report.');
+    } finally {
+      setReportSubmitting(false);
+    }
+  };
+
   const handleDeletePost = async (photo: PhotoWithAuthor) => {
     if (!token) return;
     if (!isSubnocte) {
       setConfirmDeleteId(null);
-      setRestrictedDeletePhoto(photo);
+      openReportDeleteModal(photo);
       return;
     }
 
@@ -391,7 +485,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
       }
       if (res.status === 403) {
         setConfirmDeleteId(null);
-        setRestrictedDeletePhoto(photo);
+        openReportDeleteModal(photo);
         return;
       }
       const data = await readJsonSafe(res);
@@ -411,9 +505,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
 
   const openBanModal = (targetUser: BanTargetUser) => {
     if (!isSubnocte) {
-      setRestrictedNotice(
-        `Only @subnocte can ban or unban users. You can screenshot @${targetUser.username}'s profile and send it to subnocte.`
-      );
+      openReportBanModal(targetUser);
       return;
     }
     const existing: BanTargetUser = users.find((u) => u.id === targetUser.id) || targetUser;
@@ -504,9 +596,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
   const handleUnbanUser = async (targetUser: BanTargetUser) => {
     if (!token) return;
     if (!isSubnocte) {
-      setRestrictedNotice(
-        `Only @subnocte can ban or unban users. You can screenshot @${targetUser.username}'s profile and send it to subnocte.`
-      );
+      openReportBanModal(targetUser);
       return;
     }
     setBanBusyId(targetUser.id);
@@ -943,7 +1033,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
                               if (isSubnocte) {
                                 setConfirmDeleteId(photo.id);
                               } else {
-                                setRestrictedDeletePhoto(photo);
+                                openReportDeleteModal(photo);
                               }
                             }}
                             className="min-h-[40px] px-3.5 py-2 rounded-xl border border-red-200 text-red-600 hover:bg-red-50 text-xs font-medium inline-flex items-center gap-1.5 transition-colors"
@@ -1050,7 +1140,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
                         </button>
                       )}
 
-                      {activeBan && (
+                      {isSubnocte && activeBan && (
                         <button
                           type="button"
                           disabled={busy}
@@ -1069,7 +1159,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
                         className="min-h-[40px] px-3.5 py-2 rounded-xl border border-red-200 text-red-600 hover:bg-red-50 text-xs font-medium inline-flex items-center gap-1.5 transition-colors disabled:opacity-50"
                       >
                         <Ban className="w-3.5 h-3.5" />
-                        <span>{activeBan ? 'Change Ban' : 'Ban'}</span>
+                        <span>{activeBan && isSubnocte ? 'Change Ban' : 'Ban'}</span>
                       </button>
                     </div>
                   </div>
@@ -1221,16 +1311,15 @@ export const AdminView: React.FC<AdminViewProps> = ({
         </ModalPortal>
       )}
 
-      {(restrictedDeletePhoto || restrictedNotice) && (
+      {reportModal && (
         <ModalPortal>
           <div
             className="fixed inset-0 z-50 bg-black/40 backdrop-blur-sm flex items-center justify-center p-4 animate-modal-backdrop"
             role="dialog"
             aria-modal="true"
-            aria-label="Send screenshot to subnocte"
+            aria-label="Send moderation report to subnocte"
             onClick={() => {
-              setRestrictedDeletePhoto(null);
-              setRestrictedNotice(null);
+              if (!reportSubmitting) setReportModal(null);
             }}
           >
             <div
@@ -1239,76 +1328,200 @@ export const AdminView: React.FC<AdminViewProps> = ({
             >
               <div className="flex items-start justify-between gap-3">
                 <div className="flex items-center gap-3">
-                  <div className="w-10 h-10 rounded-2xl bg-[#F5F5F7] text-[#0A0A0A] flex items-center justify-center shrink-0">
-                    <Camera className="w-4 h-4" strokeWidth={1.75} />
+                  <div className="w-10 h-10 rounded-2xl bg-[#0A0A0A] text-white flex items-center justify-center shrink-0">
+                    {reportModal.type === 'delete_post' ? (
+                      <Trash2 className="w-4 h-4" strokeWidth={1.75} />
+                    ) : (
+                      <Ban className="w-4 h-4" strokeWidth={1.75} />
+                    )}
                   </div>
                   <div>
                     <h2 className="text-base font-semibold tracking-tight text-[#0A0A0A]">
-                      {restrictedDeletePhoto ? 'Delete Request' : 'Owner Action'}
+                      {reportModal.type === 'delete_post'
+                        ? 'Request Post Deletion'
+                        : 'Request User Ban'}
                     </h2>
                     <p className="text-xs text-[#737373]">
-                      @subnocte review required
+                      Send report directly to @subnocte
                     </p>
                   </div>
                 </div>
                 <button
                   type="button"
-                  onClick={() => {
-                    setRestrictedDeletePhoto(null);
-                    setRestrictedNotice(null);
-                  }}
-                  aria-label="Close modal"
+                  disabled={reportSubmitting}
+                  onClick={() => setReportModal(null)}
+                  aria-label="Close report modal"
                   className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-full hover:bg-[#F5F5F7] transition-colors"
                 >
                   <X className="w-4 h-4" />
                 </button>
               </div>
 
-              <p className="text-sm text-[#0A0A0A] leading-relaxed">
-                {restrictedDeletePhoto
-                  ? 'Thank you! You can screenshot this post and send it to subnocte, so he can delete it.'
-                  : restrictedNotice}
-              </p>
-
-              {restrictedDeletePhoto && (
+              {reportModal.type === 'delete_post' ? (
                 <div className="p-3 rounded-2xl bg-[#F5F5F7] border border-black/[0.06] flex items-center gap-3">
                   <ResilientImage
-                    src={restrictedDeletePhoto.image_url}
-                    alt={restrictedDeletePhoto.title}
+                    src={reportModal.photo.image_url}
+                    alt={reportModal.photo.title}
                     containerClassName="w-14 h-14 rounded-xl border border-black/[0.08] shrink-0"
                     className="w-full h-full object-cover"
                   />
                   <div className="min-w-0">
                     <p className="text-sm font-medium text-[#0A0A0A] truncate">
-                      {restrictedDeletePhoto.title}
+                      {reportModal.photo.title}
                     </p>
                     <p className="text-xs text-[#737373] truncate">
-                      {restrictedDeletePhoto.profiles
-                        ? `${restrictedDeletePhoto.profiles.name} · @${restrictedDeletePhoto.profiles.username}`
+                      {reportModal.photo.profiles
+                        ? `${reportModal.photo.profiles.name} · @${reportModal.photo.profiles.username}`
                         : 'Unknown user'}
                     </p>
                     <p className="text-[11px] text-[#737373] tabular-nums">
                       {formatDate(
-                        restrictedDeletePhoto.photo_date ||
-                          restrictedDeletePhoto.created_at
+                        reportModal.photo.photo_date ||
+                          reportModal.photo.created_at
                       )}
+                    </p>
+                  </div>
+                </div>
+              ) : (
+                <div className="p-3 rounded-2xl bg-[#F5F5F7] border border-black/[0.06] flex items-center gap-3">
+                  {reportModal.user.avatar_url ? (
+                    <img
+                      src={reportModal.user.avatar_url}
+                      alt={reportModal.user.name}
+                      referrerPolicy="no-referrer"
+                      className="w-11 h-11 rounded-full object-cover border border-black/[0.08] shrink-0"
+                    />
+                  ) : (
+                    <div className="w-11 h-11 rounded-full bg-[#0A0A0A] text-white text-xs font-medium flex items-center justify-center shrink-0">
+                      {getInitials(reportModal.user.name)}
+                    </div>
+                  )}
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1">
+                      <p className="text-sm font-medium text-[#0A0A0A] truncate">
+                        {reportModal.user.name}
+                      </p>
+                      <VerifiedBadge
+                        username={reportModal.user.username}
+                        isVerified={reportModal.user.is_verified}
+                      />
+                    </div>
+                    <p className="text-xs text-[#737373] truncate">
+                      @{reportModal.user.username}
                     </p>
                   </div>
                 </div>
               )}
 
-              <div className="flex justify-end">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setRestrictedDeletePhoto(null);
-                    setRestrictedNotice(null);
-                  }}
-                  className="min-h-[42px] px-5 py-2 rounded-xl bg-[#0A0A0A] hover:bg-black/85 text-white text-xs font-medium transition-colors"
-                >
-                  Got it
-                </button>
-              </div>
+              <form onSubmit={handleSubmitReport} className="space-y-4">
+                {reportModal.type === 'ban_user' && (
+                  <>
+                    <div>
+                      <label className="block text-xs font-medium text-[#0A0A0A] mb-2">
+                        Suggested Ban Period
+                      </label>
+                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                        {BAN_PRESET_OPTIONS.map((option) => {
+                          const active = reportBanPreset === option.id;
+                          return (
+                            <button
+                              key={option.id}
+                              type="button"
+                              onClick={() => setReportBanPreset(option.id)}
+                              className={`min-h-[38px] px-3 py-1.5 rounded-xl text-xs font-medium border transition-colors ${
+                                active
+                                  ? 'bg-[#0A0A0A] text-white border-[#0A0A0A]'
+                                  : 'bg-[#F5F5F7] text-[#0A0A0A] border-transparent hover:bg-black/[0.08]'
+                              }`}
+                            >
+                              {option.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {reportBanPreset === 'custom' && (
+                      <div className="grid grid-cols-2 gap-2.5">
+                        <div>
+                          <label className="block text-xs font-medium text-[#0A0A0A] mb-1.5">
+                            Duration
+                          </label>
+                          <input
+                            type="number"
+                            min={1}
+                            step={1}
+                            value={reportCustomValue}
+                            onChange={(e) => setReportCustomValue(e.target.value)}
+                            className="w-full min-h-[42px] px-3.5 py-2 rounded-xl bg-[#F5F5F7] border border-transparent focus:bg-white focus:border-[#0A0A0A] outline-none text-sm"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-medium text-[#0A0A0A] mb-1.5">
+                            Unit
+                          </label>
+                          <select
+                            value={reportCustomUnit}
+                            onChange={(e) =>
+                              setReportCustomUnit(e.target.value as CustomUnit)
+                            }
+                            className="w-full min-h-[42px] px-3 py-2 rounded-xl bg-[#F5F5F7] border border-transparent focus:bg-white focus:border-[#0A0A0A] outline-none text-sm"
+                          >
+                            <option value="hours">Hours</option>
+                            <option value="days">Days</option>
+                          </select>
+                        </div>
+                      </div>
+                    )}
+                  </>
+                )}
+
+                <div>
+                  <label className="block text-xs font-medium text-[#0A0A0A] mb-1.5">
+                    {reportModal.type === 'delete_post'
+                      ? 'Reason for deleting'
+                      : 'Reason for banning'}
+                  </label>
+                  <textarea
+                    rows={3}
+                    maxLength={500}
+                    required
+                    value={reportReason}
+                    onChange={(e) => setReportReason(e.target.value)}
+                    placeholder={
+                      reportModal.type === 'delete_post'
+                        ? 'Explain why this post should be deleted...'
+                        : 'Explain why this user should be banned...'
+                    }
+                    autoFocus
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-[#F5F5F7] border border-transparent focus:bg-white focus:border-[#0A0A0A] outline-none text-base md:text-sm transition-colors resize-none"
+                  />
+                </div>
+
+                {reportError && (
+                  <div className="p-3 rounded-2xl bg-red-50 border border-red-200 text-xs text-red-700">
+                    {reportError}
+                  </div>
+                )}
+
+                <div className="flex items-center justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={reportSubmitting}
+                    onClick={() => setReportModal(null)}
+                    className="min-h-[42px] px-4 py-2 rounded-xl bg-[#F5F5F7] hover:bg-black/[0.08] text-xs font-medium text-[#0A0A0A] transition-colors"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={reportSubmitting}
+                    className="min-h-[42px] px-4 py-2 rounded-xl bg-[#0A0A0A] hover:bg-black/85 text-white text-xs font-medium transition-colors disabled:opacity-50"
+                  >
+                    {reportSubmitting ? 'Sending...' : 'Send to @subnocte'}
+                  </button>
+                </div>
+              </form>
             </div>
           </div>
         </ModalPortal>

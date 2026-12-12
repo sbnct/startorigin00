@@ -5,8 +5,48 @@ import path from 'path';
 import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
+function cleanEnv(value: string | undefined): string {
+  if (!value) return '';
+  return value.trim().replace(/^(['"])(.*)\1$/, '$2').trim();
+}
+
+function isPublicSupabaseKey(key: string): boolean {
+  if (!key || key.startsWith('sb_secret_')) return false;
+  if (key.startsWith('eyJ')) {
+    try {
+      const payload = JSON.parse(
+        Buffer.from(key.split('.')[1] || '', 'base64url').toString('utf8')
+      ) as { role?: string };
+      if (payload?.role === 'service_role') return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
 export default defineConfig(() => {
+  const clientEnvDefine: Record<string, string> = {};
+  const viteUrl = cleanEnv(process.env.VITE_SUPABASE_URL);
+  const serverUrl = cleanEnv(process.env.SUPABASE_URL);
+  const viteKey =
+    cleanEnv(process.env.VITE_SUPABASE_ANON_KEY) ||
+    cleanEnv(process.env.VITE_SUPABASE_PUBLISHABLE_KEY);
+  const serverPublicKey = [
+    cleanEnv(process.env.SUPABASE_ANON_KEY),
+    cleanEnv(process.env.SUPABASE_PUBLISHABLE_KEY),
+  ].find((k) => isPublicSupabaseKey(k));
+
+  if (!viteUrl && serverUrl && (viteKey || serverPublicKey)) {
+    clientEnvDefine['import.meta.env.VITE_SUPABASE_URL'] = JSON.stringify(serverUrl);
+  }
+  if (!viteKey && serverPublicKey) {
+    clientEnvDefine['import.meta.env.VITE_SUPABASE_ANON_KEY'] =
+      JSON.stringify(serverPublicKey);
+  }
+
   return {
+    define: clientEnvDefine,
     plugins: [
       react(),
       tailwindcss(),

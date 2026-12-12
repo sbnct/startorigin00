@@ -867,3 +867,56 @@ BEGIN
 END;
 $$;
 
+-- 9. Moderation Reports (Moderator -> @subnocte review queue)
+CREATE TABLE IF NOT EXISTS public.moderation_reports (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  report_type text NOT NULL CHECK (report_type IN ('delete_post', 'ban_user')),
+  status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'accepted', 'declined')),
+  reason text NOT NULL DEFAULT '',
+  moderator_username text NOT NULL DEFAULT 'Moderator',
+  moderator_user_id uuid REFERENCES public.profiles(id) ON DELETE SET NULL,
+  target_photo_id uuid REFERENCES public.photos(id) ON DELETE SET NULL,
+  target_user_id uuid REFERENCES public.profiles(id) ON DELETE CASCADE,
+  photo_snapshot jsonb,
+  ban_duration_hours integer,
+  ban_permanent boolean NOT NULL DEFAULT false,
+  resolved_by uuid REFERENCES public.profiles(id) ON DELETE SET NULL,
+  resolved_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS moderation_reports_status_created_idx
+  ON public.moderation_reports (status, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS moderation_reports_target_user_idx
+  ON public.moderation_reports (target_user_id);
+
+ALTER TABLE public.moderation_reports ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "Subnocte can view moderation reports" ON public.moderation_reports;
+CREATE POLICY "Subnocte can view moderation reports"
+  ON public.moderation_reports FOR SELECT
+  USING (
+    EXISTS (
+      SELECT 1
+      FROM public.profiles p
+      WHERE p.id = auth.uid()
+        AND lower(p.username) = 'subnocte'
+    )
+  );
+
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_publication WHERE pubname = 'supabase_realtime') THEN
+    IF NOT EXISTS (
+      SELECT 1
+      FROM pg_publication_tables
+      WHERE pubname = 'supabase_realtime'
+        AND schemaname = 'public'
+        AND tablename = 'moderation_reports'
+    ) THEN
+      ALTER PUBLICATION supabase_realtime ADD TABLE public.moderation_reports;
+    END IF;
+  END IF;
+END;
+$$;

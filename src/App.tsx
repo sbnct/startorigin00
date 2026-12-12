@@ -16,6 +16,7 @@ import { CinemaModal } from './components/CinemaModal';
 import { AuthView } from './components/AuthView';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { AdminView } from './components/AdminView';
+import { SubnoctePanel } from './components/SubnoctePanel';
 import { LandingView } from './components/LandingView';
 import { syncAndNotifyAchievements } from './lib/achievements';
 import { fetchUnreadNotificationsCount } from './lib/notifications';
@@ -143,6 +144,16 @@ function AppContent() {
   const [refreshKey, setRefreshKey] = useState(0);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [unreadNotificationsCount, setUnreadNotificationsCount] = useState(0);
+  const [subnocteToken, setSubnocteToken] = useState<string | null>(null);
+  const [profileCheckedUserId, setProfileCheckedUserId] = useState<string | null>(null);
+  const [incomingReportSignal, setIncomingReportSignal] = useState(0);
+  const [notificationPermission, setNotificationPermission] = useState<
+    NotificationPermission | 'unsupported'
+  >(() =>
+    typeof window !== 'undefined' && 'Notification' in window
+      ? Notification.permission
+      : 'unsupported'
+  );
 
   const prevUserIdRef = useRef<string | null>(null);
   const currentRoute = routeStack[routeStack.length - 1] || { tab: 'add' };
@@ -169,6 +180,7 @@ function AppContent() {
   const loadCurrentProfile = useCallback(async (activeSession: Session | null) => {
     if (!activeSession?.user) {
       setCurrentUserProfile(null);
+      setProfileCheckedUserId(null);
       return;
     }
 
@@ -211,6 +223,8 @@ function AppContent() {
       }
     } catch {
       // Non-fatal; keep session intact even if profile fetch momentarily fails
+    } finally {
+      setProfileCheckedUserId(activeSession.user.id);
     }
   }, []);
 
@@ -283,13 +297,150 @@ function AppContent() {
     };
   }, [session?.user?.id, refreshKey, refreshUnreadCount]);
 
+  const effectiveUsername = (
+    currentUserProfile?.username ||
+    (typeof session?.user?.user_metadata?.username === 'string'
+      ? session.user.user_metadata.username
+      : '')
+  )
+    .trim()
+    .toLowerCase();
+  const isSubnocteUser = Boolean(session?.user && effectiveUsername === 'subnocte');
+
   useEffect(() => {
-    if (!session?.user?.id) return;
+    if (!isSubnocteUser) {
+      setSubnocteToken(null);
+    }
+  }, [isSubnocteUser]);
+
+  const requestNotificationPermission = useCallback(async (): Promise<
+    NotificationPermission | 'unsupported'
+  > => {
+    if (typeof window === 'undefined' || !('Notification' in window)) {
+      setNotificationPermission('unsupported');
+      return 'unsupported';
+    }
+    try {
+      const result = await Notification.requestPermission();
+      setNotificationPermission(result);
+      return result;
+    } catch {
+      const current = Notification.permission;
+      setNotificationPermission(current);
+      return current;
+    }
+  }, []);
+
+  const sendReportPushNotification = useCallback(
+    async (record: {
+      id?: string;
+      report_type?: string;
+      moderator_username?: string;
+      reason?: string;
+    }) => {
+      if (
+        typeof window === 'undefined' ||
+        !('Notification' in window) ||
+        Notification.permission !== 'granted'
+      ) {
+        return;
+      }
+
+      const title =
+        record.report_type === 'ban_user'
+          ? 'New Ban Report'
+          : 'New Post Delete Report';
+      const mod = record.moderator_username || 'moderator';
+      const reasonSnippet = (record.reason || '').trim().slice(0, 140);
+      const body = reasonSnippet
+        ? `@${mod}: ${reasonSnippet}`
+        : `@${mod} sent a moderation report for review.`;
+      const tag = `mod-report-${record.id || Date.now()}`;
+
+      try {
+        if ('serviceWorker' in navigator) {
+          const reg = await navigator.serviceWorker.getRegistration();
+          if (reg) {
+            await reg.showNotification(title, {
+              body,
+              icon: '/pwa-192x192.png',
+              badge: '/pwa-192x192.png',
+              tag,
+              data: { url: '/' },
+            });
+            return;
+          }
+        }
+        new Notification(title, {
+          body,
+          icon: '/pwa-192x192.png',
+          tag,
+        });
+      } catch {
+        // Ignore browser notification delivery errors
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (!isSubnocteUser) return;
+
+    if (typeof window !== 'undefined' && 'Notification' in window) {
+      setNotificationPermission(Notification.permission);
+      if (Notification.permission === 'default') {
+        void requestNotificationPermission();
+      }
+    }
+
+    const channel = supabase
+      .channel('subnocte:moderation_reports')
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'moderation_reports',
+        },
+        (payload) => {
+          if (payload.eventType === 'INSERT') {
+            const rec = (payload.new || {}) as {
+              id?: string;
+              status?: string;
+              report_type?: string;
+              moderator_username?: string;
+              reason?: string;
+            };
+            if (!rec.status || rec.status === 'pending') {
+              showToast(
+                `New moderation report from @${rec.moderator_username || 'moderator'}`
+              );
+              void sendReportPushNotification(rec);
+            }
+          }
+          setIncomingReportSignal((n) => n + 1);
+        }
+      )
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, [
+    isSubnocteUser,
+    requestNotificationPermission,
+    sendReportPushNotification,
+    showToast,
+  ]);
+
+  useEffect(() => {
+    if (!session?.user?.id || isSubnocteUser) return;
     syncAndNotifyAchievements(session.user.id, currentUserProfile, showToast).catch(
       () => {}
     );
   }, [
     session?.user?.id,
+    isSubnocteUser,
     currentUserProfile?.username,
     currentUserProfile?.is_verified,
     refreshKey,
@@ -375,6 +526,8 @@ function AppContent() {
     } finally {
       setSession(null);
       setCurrentUserProfile(null);
+      setProfileCheckedUserId(null);
+      setSubnocteToken(null);
       setAuthModalOpen(false);
       setBrowseAsGuest(false);
       setRouteStack([{ tab: 'feed' }]);
@@ -397,7 +550,7 @@ function AppContent() {
           onExitAdmin={handleExitAdmin}
           onOpenCinema={openCinema}
           supabaseAccessToken={session?.access_token || null}
-          currentUserUsername={currentUserProfile?.username || null}
+          currentUserUsername={effectiveUsername || currentUserProfile?.username || null}
         />
         <CinemaModal
           items={cinemaState?.items || []}
@@ -409,8 +562,47 @@ function AppContent() {
     );
   }
 
-  if (!authReady) {
+  if (
+    !authReady ||
+    (session?.user && profileCheckedUserId !== session.user.id && !isSubnocteUser)
+  ) {
     return <div className="min-h-screen bg-white" />;
+  }
+
+  if (isSubnocteUser) {
+    return (
+      <>
+        <SubnoctePanel
+          subnocteToken={subnocteToken}
+          onUnlocked={(nextToken) => setSubnocteToken(nextToken)}
+          onLock={() => setSubnocteToken(null)}
+          onSignOut={handleSignOut}
+          onOpenAdmin={() => {
+            window.history.pushState({}, '', '/admin');
+            setIsAdminRoute(true);
+          }}
+          onOpenCinema={openCinema}
+          supabaseAccessToken={session?.access_token || null}
+          notificationPermission={notificationPermission}
+          onRequestNotifications={requestNotificationPermission}
+          incomingReportSignal={incomingReportSignal}
+        />
+        <CinemaModal
+          items={cinemaState?.items || []}
+          initialIndex={cinemaState?.index || 0}
+          onClose={() => setCinemaState(null)}
+        />
+        <OfflineIndicator />
+        {toastMessage && (
+          <div
+            role="status"
+            className="fixed bottom-6 right-4 sm:right-6 z-50 px-4 py-3 rounded-2xl bg-[#0A0A0A] text-white text-xs font-medium shadow-xl"
+          >
+            {toastMessage}
+          </div>
+        )}
+      </>
+    );
   }
 
   if (session?.user && isProfileBanned(currentUserProfile) && currentUserProfile?.banned_until) {

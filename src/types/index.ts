@@ -99,3 +99,46 @@ export interface CinemaPhoto {
   image_url: string;
   subtitle?: string;
 }
+
+export type ModerationReportType = 'delete_post' | 'ban_user';
+export type ModerationReportStatus = 'pending' | 'accepted' | 'declined';
+
+export interface ModerationReportPhotoSnapshot {
+  id: string;
+  title: string;
+  image_url: string;
+  privacy?: PhotoPrivacy;
+  photo_date?: string;
+  created_at?: string;
+}
+
+export interface ModerationReport {
+  id: string;
+  report_type: ModerationReportType;
+  status: ModerationReportStatus;
+  reason: string;
+  moderator_username: string;
+  moderator_user_id: string | null;
+  target_photo_id: string | null;
+  target_user_id: string | null;
+  photo_snapshot: ModerationReportPhotoSnapshot | null;
+  ban_duration_hours: number | null;
+  ban_permanent: boolean;
+  resolved_by: string | null;
+  resolved_at: string | null;
+  created_at: string;
+  target_user?: Pick<
+    Profile,
+    | 'id'
+    | 'name'
+    | 'username'
+    | 'email'
+    | 'bio'
+    | 'avatar_url'
+    | 'is_verified'
+    | 'banned_until'
+    | 'ban_reason'
+    | 'created_at'
+  > | null;
+  target_photo?: PhotoWithAuthor | null;
+}
