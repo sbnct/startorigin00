@@ -41,6 +41,9 @@ interface SubnoctePanelProps {
   notificationPermission: NotificationPermission | 'unsupported';
   onRequestNotifications: () => Promise<NotificationPermission | 'unsupported'>;
   incomingReportSignal: number;
+  isSubnocte?: boolean;
+  actorUsername?: string | null;
+  onModerationBanned?: () => void;
 }
 
 type ReportTab = 'pending' | 'history';
@@ -57,6 +60,7 @@ interface InspectedUserDetails {
   followers: InspectUserProfile[];
   following: InspectUserProfile[];
   restricted: InspectUserProfile[];
+  canViewConnections?: boolean;
 }
 
 interface InspectedPostDetails {
@@ -110,10 +114,14 @@ export const SubnoctePanel: React.FC<SubnoctePanelProps> = ({
   notificationPermission,
   onRequestNotifications,
   incomingReportSignal,
+  isSubnocte = true,
+  actorUsername = null,
+  onModerationBanned,
 }) => {
   const [password, setPassword] = useState('');
   const [authError, setAuthError] = useState<string | null>(null);
   const [authLoading, setAuthLoading] = useState(false);
+  const [apiIsSubnocte, setApiIsSubnocte] = useState<boolean>(isSubnocte);
 
   const [activeTab, setActiveTab] = useState<ReportTab>('pending');
   const [reports, setReports] = useState<ModerationReport[]>([]);
@@ -131,6 +139,15 @@ export const SubnoctePanel: React.FC<SubnoctePanelProps> = ({
     useState<InspectedUserDetails | null>(null);
   const [userLoading, setUserLoading] = useState(false);
   const [inspectUserTab, setInspectUserTab] = useState<InspectUserTab>('posts');
+
+  useEffect(() => {
+    setApiIsSubnocte(isSubnocte);
+  }, [isSubnocte]);
+
+  const effectiveIsSubnocte = apiIsSubnocte && isSubnocte;
+  const displayActorHandle =
+    actorUsername?.trim().toLowerCase() ||
+    (isSubnocte ? 'subnocte' : 'lead_mod');
 
   const getFreshSupabaseToken = useCallback(async (): Promise<string | null> => {
     try {
@@ -181,15 +198,26 @@ export const SubnoctePanel: React.FC<SubnoctePanelProps> = ({
       try {
         const headers = await getAuthHeaders();
         const res = await fetch('/api/admin/reports', { headers });
+        const data = await readJsonSafe(res);
         if (res.status === 401) {
           onLock();
-          setAuthError('Session expired. Enter Subnocte panel password again.');
+          setAuthError('Session expired. Enter panel password again.');
           return;
         }
-        const data = await readJsonSafe(res);
+        if (res.status === 403 && data.modBanned) {
+          onLock();
+          onModerationBanned?.();
+          setAuthError(
+            data.error || 'Your moderation access has been suspended by @subnocte.'
+          );
+          return;
+        }
         if (!res.ok) {
           setError(data.error || `Failed to load reports (HTTP ${res.status}).`);
           return;
+        }
+        if (typeof data.isSubnocte === 'boolean') {
+          setApiIsSubnocte(data.isSubnocte);
         }
         setReports((data.reports as ModerationReport[]) || []);
       } catch {
@@ -202,7 +230,7 @@ export const SubnoctePanel: React.FC<SubnoctePanelProps> = ({
         }
       }
     },
-    [subnocteToken, getAuthHeaders, onLock]
+    [subnocteToken, getAuthHeaders, onLock, onModerationBanned]
   );
 
   useEffect(() => {
@@ -241,7 +269,7 @@ export const SubnoctePanel: React.FC<SubnoctePanelProps> = ({
     e.preventDefault();
     setAuthError(null);
     if (!password) {
-      setAuthError('Enter the Subnocte panel password.');
+      setAuthError('Enter the panel password.');
       return;
     }
 
@@ -258,11 +286,22 @@ export const SubnoctePanel: React.FC<SubnoctePanelProps> = ({
         body: JSON.stringify({ password }),
       });
       const data = await readJsonSafe(res);
+      if (res.status === 403 && data.modBanned) {
+        onLock();
+        onModerationBanned?.();
+        setAuthError(
+          data.error || 'Your moderation access has been suspended by @subnocte.'
+        );
+        return;
+      }
       if (!res.ok || !data.token) {
         setAuthError(
           data.error || `Authentication failed (HTTP ${res.status}).`
         );
         return;
+      }
+      if (typeof data.isSubnocte === 'boolean') {
+        setApiIsSubnocte(data.isSubnocte);
       }
       setPassword('');
       onUnlocked(data.token as string);
@@ -292,12 +331,20 @@ export const SubnoctePanel: React.FC<SubnoctePanelProps> = ({
           decision,
         }),
       });
+      const data = await readJsonSafe(res);
       if (res.status === 401) {
         onLock();
-        setAuthError('Session expired. Enter Subnocte panel password again.');
+        setAuthError('Session expired. Enter panel password again.');
         return;
       }
-      const data = await readJsonSafe(res);
+      if (res.status === 403 && data.modBanned) {
+        onLock();
+        onModerationBanned?.();
+        setAuthError(
+          data.error || 'Your moderation access has been suspended by @subnocte.'
+        );
+        return;
+      }
       if (!res.ok) {
         setError(data.error || `Failed to update report (HTTP ${res.status}).`);
         return;
@@ -347,8 +394,13 @@ export const SubnoctePanel: React.FC<SubnoctePanelProps> = ({
 
   const handleInspectPost = async (report: ModerationReport) => {
     if (!subnocteToken) return;
+    if (report.photo_restricted && !effectiveIsSubnocte) {
+      setError('Private, limited, and followers-only posts can only be viewed by @subnocte.');
+      return;
+    }
+
     const fallbackSnapshot = report.target_photo || report.photo_snapshot;
-    if (fallbackSnapshot) {
+    if (fallbackSnapshot && fallbackSnapshot.image_url) {
       setInspectedPost({
         id: fallbackSnapshot.id,
         title: fallbackSnapshot.title,
@@ -361,7 +413,7 @@ export const SubnoctePanel: React.FC<SubnoctePanelProps> = ({
     }
 
     if (!report.target_photo_id) {
-      if (fallbackSnapshot) {
+      if (fallbackSnapshot && fallbackSnapshot.image_url) {
         setInspectedPost((prev) =>
           prev ? { ...prev, deletedFromDb: true } : prev
         );
@@ -378,13 +430,32 @@ export const SubnoctePanel: React.FC<SubnoctePanelProps> = ({
         )}`,
         { headers }
       );
+      const data = await readJsonSafe(res);
+      if (res.status === 401) {
+        onLock();
+        return;
+      }
+      if (res.status === 403) {
+        setInspectedPost(null);
+        if (data.modBanned) {
+          onLock();
+          onModerationBanned?.();
+          setAuthError(
+            data.error || 'Your moderation access has been suspended by @subnocte.'
+          );
+        } else {
+          setError(
+            data.error || 'You do not have permission to view this restricted post.'
+          );
+        }
+        return;
+      }
       if (res.status === 404) {
         setInspectedPost((prev) =>
           prev ? { ...prev, deletedFromDb: true } : prev
         );
         return;
       }
-      const data = await readJsonSafe(res);
       if (res.ok && data.photo) {
         setInspectedPost(data.photo as InspectedPostDetails);
       }
@@ -407,11 +478,19 @@ export const SubnoctePanel: React.FC<SubnoctePanelProps> = ({
         `/api/admin/reports?inspectUserId=${encodeURIComponent(userId)}`,
         { headers }
       );
+      const data = await readJsonSafe(res);
       if (res.status === 401) {
         onLock();
         return;
       }
-      const data = await readJsonSafe(res);
+      if (res.status === 403 && data.modBanned) {
+        onLock();
+        onModerationBanned?.();
+        setAuthError(
+          data.error || 'Your moderation access has been suspended by @subnocte.'
+        );
+        return;
+      }
       if (!res.ok || !data.user) {
         setError(data.error || `Failed to load user (HTTP ${res.status}).`);
         return;
@@ -422,6 +501,10 @@ export const SubnoctePanel: React.FC<SubnoctePanelProps> = ({
         followers: (data.followers as InspectUserProfile[]) || [],
         following: (data.following as InspectUserProfile[]) || [],
         restricted: (data.restricted as InspectUserProfile[]) || [],
+        canViewConnections:
+          typeof data.canViewConnections === 'boolean'
+            ? data.canViewConnections
+            : effectiveIsSubnocte,
       });
     } catch {
       setError('Network error while inspecting user.');
@@ -457,10 +540,10 @@ export const SubnoctePanel: React.FC<SubnoctePanelProps> = ({
               </div>
               <div>
                 <h1 className="text-lg font-semibold tracking-tight text-[#0A0A0A]">
-                  Subnocte Panel
+                  {isSubnocte ? 'Subnocte Panel' : 'Moderation Panel'}
                 </h1>
                 <p className="text-xs text-[#737373]">
-                  Signed in as @subnocte · Enter panel passcode
+                  Signed in as @{displayActorHandle} · Enter panel passcode
                 </p>
               </div>
             </div>
@@ -509,7 +592,7 @@ export const SubnoctePanel: React.FC<SubnoctePanelProps> = ({
                 type="password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder="Enter Subnocte panel password"
+                placeholder="Enter panel password"
                 autoFocus
                 className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl bg-[#F5F5F7] border border-transparent focus:bg-white focus:border-[#0A0A0A] outline-none text-base md:text-sm transition-colors"
               />
@@ -520,7 +603,11 @@ export const SubnoctePanel: React.FC<SubnoctePanelProps> = ({
               disabled={authLoading}
               className="w-full min-h-[46px] px-4 py-3 rounded-xl bg-[#0A0A0A] text-white text-sm font-medium hover:bg-black/85 transition-colors disabled:opacity-50"
             >
-              {authLoading ? 'Verifying...' : 'Unlock Subnocte Panel'}
+              {authLoading
+                ? 'Verifying...'
+                : isSubnocte
+                ? 'Unlock Subnocte Panel'
+                : 'Unlock Moderation Panel'}
             </button>
           </form>
 
@@ -557,10 +644,12 @@ export const SubnoctePanel: React.FC<SubnoctePanelProps> = ({
             <div>
               <div className="flex flex-wrap items-center gap-2">
                 <h1 className="text-xl sm:text-2xl font-semibold tracking-tight text-[#0A0A0A]">
-                  Subnocte Reports
+                  {effectiveIsSubnocte ? 'Subnocte Reports' : 'Moderation Reports'}
                 </h1>
                 <span className="px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-[#0A0A0A] text-white">
-                  @subnocte · Owner
+                  {effectiveIsSubnocte
+                    ? '@subnocte · Owner'
+                    : `@${displayActorHandle} · Lead Mod`}
                 </span>
               </div>
               <p className="text-xs text-[#737373] tabular-nums mt-0.5">
@@ -694,6 +783,9 @@ export const SubnoctePanel: React.FC<SubnoctePanelProps> = ({
                 const isPending = report.status === 'pending';
                 const busy = busyReportId === report.id;
                 const photoPreview = report.target_photo || report.photo_snapshot;
+                const isPhotoRestricted = Boolean(
+                  report.photo_restricted && !effectiveIsSubnocte
+                );
                 const targetUser = report.target_user;
 
                 return (
@@ -773,7 +865,24 @@ export const SubnoctePanel: React.FC<SubnoctePanelProps> = ({
 
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
                       <div className="flex items-center gap-3 min-w-0">
-                        {isDeletePost && photoPreview ? (
+                        {isDeletePost && isPhotoRestricted ? (
+                          <>
+                            <div className="w-14 h-14 rounded-xl border border-black/[0.08] bg-[#F5F5F7] flex items-center justify-center shrink-0 text-[#737373]">
+                              <Lock className="w-4 h-4" />
+                            </div>
+                            <div className="min-w-0">
+                              <p className="text-sm font-medium text-[#0A0A0A] truncate">
+                                {photoPreview?.title || 'Restricted Post'}
+                              </p>
+                              <p className="text-xs text-[#737373] truncate">
+                                {targetUser
+                                  ? `${targetUser.name} · @${targetUser.username}`
+                                  : 'Unknown author'}{' '}
+                                · Private/Followers post (@subnocte only)
+                              </p>
+                            </div>
+                          </>
+                        ) : isDeletePost && photoPreview ? (
                           <>
                             <button
                               type="button"
@@ -839,7 +948,7 @@ export const SubnoctePanel: React.FC<SubnoctePanelProps> = ({
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2 shrink-0">
-                        {(isDeletePost || photoPreview) && (
+                        {(isDeletePost || photoPreview) && !isPhotoRestricted && (
                           <button
                             type="button"
                             onClick={() => handleInspectPost(report)}
@@ -1085,27 +1194,40 @@ export const SubnoctePanel: React.FC<SubnoctePanelProps> = ({
 
                   <div className="shrink-0">
                     <SlidingTabs
-                      value={inspectUserTab}
+                      value={
+                        inspectedUser.canViewConnections ?? effectiveIsSubnocte
+                          ? inspectUserTab
+                          : 'posts'
+                      }
                       onChange={setInspectUserTab}
                       fullWidth
-                      items={[
-                        {
-                          id: 'posts',
-                          label: `Posts (${inspectedUser.photos.length})`,
-                        },
-                        {
-                          id: 'followers',
-                          label: `Followers (${inspectedUser.followers.length})`,
-                        },
-                        {
-                          id: 'following',
-                          label: `Following (${inspectedUser.following.length})`,
-                        },
-                        {
-                          id: 'restricted',
-                          label: `Restricted (${inspectedUser.restricted.length})`,
-                        },
-                      ]}
+                      items={
+                        inspectedUser.canViewConnections ?? effectiveIsSubnocte
+                          ? [
+                              {
+                                id: 'posts',
+                                label: `Posts (${inspectedUser.photos.length})`,
+                              },
+                              {
+                                id: 'followers',
+                                label: `Followers (${inspectedUser.followers.length})`,
+                              },
+                              {
+                                id: 'following',
+                                label: `Following (${inspectedUser.following.length})`,
+                              },
+                              {
+                                id: 'restricted',
+                                label: `Restricted (${inspectedUser.restricted.length})`,
+                              },
+                            ]
+                          : [
+                              {
+                                id: 'posts',
+                                label: `Public Posts (${inspectedUser.photos.length})`,
+                              },
+                            ]
+                      }
                     />
                   </div>
 

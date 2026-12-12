@@ -1,6 +1,7 @@
 import {
   ApiRequestLike,
   ApiResponseLike,
+  formatModBannedError,
   parseJsonBody,
   resolveAdminActor,
   signSubnocteToken,
@@ -14,9 +15,18 @@ export default async function handler(req: ApiRequestLike, res: ApiResponseLike)
   }
 
   const actor = await resolveAdminActor(req);
-  if (!actor.isSubnocte || !actor.userId) {
+  if (actor.isModBanned) {
     res.status(403).json({
-      error: 'Only @subnocte can access the Subnocte moderation panel.',
+      error: formatModBannedError(actor),
+      modBanned: true,
+      modBannedUntil: actor.modBannedUntil,
+      modBanReason: actor.modBanReason,
+    });
+    return;
+  }
+  if (!actor.canModerateDirect || !actor.userId) {
+    res.status(403).json({
+      error: 'Only @subnocte, @w1nterxd, and @ggez can access the review panel.',
     });
     return;
   }
@@ -24,10 +34,17 @@ export default async function handler(req: ApiRequestLike, res: ApiResponseLike)
   const body = parseJsonBody(req);
   const password = typeof body.password === 'string' ? body.password : '';
   if (!verifySubnoctePanelPassword(password)) {
-    res.status(401).json({ error: 'Invalid Subnocte panel password.' });
+    res.status(401).json({ error: 'Invalid panel password.' });
     return;
   }
 
   const token = signSubnocteToken(actor.userId);
-  res.status(200).json({ token, username: actor.username });
+  res.status(200).json({
+    token,
+    username: actor.username,
+    isSubnocte: actor.isSubnocte,
+    isW1nterxd: actor.isW1nterxd,
+    isGgez: actor.isGgez,
+    isLeadMod: actor.isLeadMod,
+  });
 }

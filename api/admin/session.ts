@@ -13,12 +13,17 @@ export default async function handler(req: ApiRequestLike, res: ApiResponseLike)
   }
 
   const valid = verifyAdminToken(extractToken(req));
-  const actor = valid
-    ? await resolveAdminActor(req)
-    : { isSubnocte: false, username: null };
+  const actor = valid ? await resolveAdminActor(req) : null;
   res.status(200).json({
-    authenticated: valid,
-    isSubnocte: actor.isSubnocte,
-    actorUsername: actor.username,
+    authenticated: valid && !actor?.isModBanned,
+    isSubnocte: Boolean(actor?.isSubnocte),
+    isW1nterxd: Boolean(actor?.isW1nterxd),
+    isGgez: Boolean(actor?.isGgez),
+    isLeadMod: Boolean(actor?.isLeadMod),
+    canModerateDirect: Boolean(actor?.canModerateDirect),
+    isModBanned: Boolean(actor?.isModBanned),
+    modBannedUntil: actor?.modBannedUntil || null,
+    modBanReason: actor?.modBanReason || '',
+    actorUsername: actor?.username || null,
   });
 }

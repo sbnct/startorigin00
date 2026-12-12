@@ -17,6 +17,8 @@ CREATE TABLE IF NOT EXISTS public.profiles (
   is_verified boolean NOT NULL DEFAULT false,
   banned_until timestamptz,
   ban_reason text NOT NULL DEFAULT '',
+  mod_banned_until timestamptz,
+  mod_ban_reason text NOT NULL DEFAULT '',
   created_at timestamptz NOT NULL DEFAULT now()
 );
 
@@ -26,6 +28,10 @@ ALTER TABLE public.profiles
   ADD COLUMN IF NOT EXISTS banned_until timestamptz;
 ALTER TABLE public.profiles
   ADD COLUMN IF NOT EXISTS ban_reason text NOT NULL DEFAULT '';
+ALTER TABLE public.profiles
+  ADD COLUMN IF NOT EXISTS mod_banned_until timestamptz;
+ALTER TABLE public.profiles
+  ADD COLUMN IF NOT EXISTS mod_ban_reason text NOT NULL DEFAULT '';
 
 UPDATE public.profiles
 SET is_verified = true
@@ -900,14 +906,22 @@ CREATE INDEX IF NOT EXISTS moderation_reports_target_user_idx
 ALTER TABLE public.moderation_reports ENABLE ROW LEVEL SECURITY;
 
 DROP POLICY IF EXISTS "Subnocte can view moderation reports" ON public.moderation_reports;
-CREATE POLICY "Subnocte can view moderation reports"
+DROP POLICY IF EXISTS "Subnocte and w1nterxd can view moderation reports" ON public.moderation_reports;
+DROP POLICY IF EXISTS "Reviewers can view moderation reports" ON public.moderation_reports;
+CREATE POLICY "Reviewers can view moderation reports"
   ON public.moderation_reports FOR SELECT
   USING (
     EXISTS (
       SELECT 1
       FROM public.profiles p
       WHERE p.id = auth.uid()
-        AND lower(p.username) = 'subnocte'
+        AND (
+          lower(p.username) = 'subnocte'
+          OR (
+            lower(p.username) IN ('w1nterxd', 'ggez')
+            AND (p.mod_banned_until IS NULL OR p.mod_banned_until <= now())
+          )
+        )
     )
   );
 

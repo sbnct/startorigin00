@@ -1,7 +1,9 @@
 import {
+  AdminActor,
   ApiRequestLike,
   ApiResponseLike,
   extractToken,
+  formatModBannedError,
   getSupabaseAdmin,
   isValidUuid,
   parseJsonBody,
@@ -25,12 +27,13 @@ function getQueryParam(req: ApiRequestLike, name: string): string {
   return '';
 }
 
-function isSubnocteAuthorized(
-  token: string | null,
-  actor: { isSubnocte: boolean; userId: string | null }
-): boolean {
-  if (!actor.isSubnocte || !actor.userId) return false;
+function isReviewerAuthorized(token: string | null, actor: AdminActor): boolean {
+  if (!actor.canModerateDirect || actor.isModBanned || !actor.userId) return false;
   return verifySubnocteToken(token, actor.userId) || verifyAdminToken(token);
+}
+
+function isPublicOrUnlisted(privacy: unknown): boolean {
+  return privacy === 'public' || privacy === 'unlisted';
 }
 
 function handleReportsDbError(res: ApiResponseLike, err: { message?: string }) {
@@ -50,7 +53,16 @@ export default async function handler(req: ApiRequestLike, res: ApiResponseLike)
 
   if (req.method === 'GET') {
     const actor = await resolveAdminActor(req);
-    if (!isSubnocteAuthorized(token, actor)) {
+    if (actor.isModBanned) {
+      res.status(403).json({
+        error: formatModBannedError(actor),
+        modBanned: true,
+        modBannedUntil: actor.modBannedUntil,
+        modBanReason: actor.modBanReason,
+      });
+      return;
+    }
+    if (!isReviewerAuthorized(token, actor)) {
       res.status(401).json({ error: 'Unauthorized' });
       return;
     }
@@ -66,6 +78,16 @@ export default async function handler(req: ApiRequestLike, res: ApiResponseLike)
           return;
         }
 
+        let photosQuery = supabaseAdmin
+          .from('photos')
+          .select('*')
+          .eq('user_id', inspectUserId)
+          .order('created_at', { ascending: false })
+          .limit(40);
+        if (!actor.isSubnocte) {
+          photosQuery = photosQuery.in('privacy', ['public', 'unlisted']);
+        }
+
         const [profileRes, photosRes, followersRes, followingRes, restrictedRes] =
           await Promise.all([
             supabaseAdmin
@@ -73,33 +95,34 @@ export default async function handler(req: ApiRequestLike, res: ApiResponseLike)
               .select('*')
               .eq('id', inspectUserId)
               .maybeSingle(),
-            supabaseAdmin
-              .from('photos')
-              .select('*')
-              .eq('user_id', inspectUserId)
-              .order('created_at', { ascending: false })
-              .limit(40),
-            supabaseAdmin
-              .from('subscriptions')
-              .select(
-                'subscriber_id, profiles:subscriber_id (id, name, username, avatar_url, is_verified)'
-              )
-              .eq('target_user_id', inspectUserId)
-              .order('created_at', { ascending: false }),
-            supabaseAdmin
-              .from('subscriptions')
-              .select(
-                'target_user_id, profiles:target_user_id (id, name, username, avatar_url, is_verified)'
-              )
-              .eq('subscriber_id', inspectUserId)
-              .order('created_at', { ascending: false }),
-            supabaseAdmin
-              .from('subscription_restrictions')
-              .select(
-                'restricted_user_id, profiles:restricted_user_id (id, name, username, avatar_url, is_verified)'
-              )
-              .eq('owner_id', inspectUserId)
-              .order('created_at', { ascending: false }),
+            photosQuery,
+            actor.isSubnocte
+              ? supabaseAdmin
+                  .from('subscriptions')
+                  .select(
+                    'subscriber_id, profiles:subscriber_id (id, name, username, avatar_url, is_verified)'
+                  )
+                  .eq('target_user_id', inspectUserId)
+                  .order('created_at', { ascending: false })
+              : Promise.resolve({ data: [], error: null }),
+            actor.isSubnocte
+              ? supabaseAdmin
+                  .from('subscriptions')
+                  .select(
+                    'target_user_id, profiles:target_user_id (id, name, username, avatar_url, is_verified)'
+                  )
+                  .eq('subscriber_id', inspectUserId)
+                  .order('created_at', { ascending: false })
+              : Promise.resolve({ data: [], error: null }),
+            actor.isSubnocte
+              ? supabaseAdmin
+                  .from('subscription_restrictions')
+                  .select(
+                    'restricted_user_id, profiles:restricted_user_id (id, name, username, avatar_url, is_verified)'
+                  )
+                  .eq('owner_id', inspectUserId)
+                  .order('created_at', { ascending: false })
+              : Promise.resolve({ data: [], error: null }),
           ]);
 
         if (profileRes.error) {
@@ -119,9 +142,10 @@ export default async function handler(req: ApiRequestLike, res: ApiResponseLike)
         res.status(200).json({
           user: profileRes.data,
           photos: photosRes.data || [],
-          followers: mapProfiles(followersRes.data),
-          following: mapProfiles(followingRes.data),
-          restricted: mapProfiles(restrictedRes.data),
+          followers: actor.isSubnocte ? mapProfiles(followersRes.data) : [],
+          following: actor.isSubnocte ? mapProfiles(followingRes.data) : [],
+          restricted: actor.isSubnocte ? mapProfiles(restrictedRes.data) : [],
+          canViewConnections: actor.isSubnocte,
         });
         return;
       }
@@ -149,6 +173,12 @@ export default async function handler(req: ApiRequestLike, res: ApiResponseLike)
         }
         if (!photo) {
           res.status(404).json({ error: 'Post not found (it may already be deleted).' });
+          return;
+        }
+        if (!actor.isSubnocte && !isPublicOrUnlisted(photo.privacy)) {
+          res.status(403).json({
+            error: 'Only @subnocte can view private, limited, or followers-only photos.',
+          });
           return;
         }
 
@@ -215,17 +245,36 @@ export default async function handler(req: ApiRequestLike, res: ApiResponseLike)
       }
 
       const enriched = reports
-        .map((r) => ({
-          ...r,
-          target_user:
-            typeof r.target_user_id === 'string'
-              ? userMap.get(r.target_user_id) || null
-              : null,
-          target_photo:
+        .map((r) => {
+          const targetPhoto =
             typeof r.target_photo_id === 'string'
-              ? photoMap.get(r.target_photo_id) || null
-              : null,
-        }))
+              ? (photoMap.get(r.target_photo_id) as Record<string, unknown> | undefined) ||
+                null
+              : null;
+          const snapshot = (r.photo_snapshot as Record<string, unknown> | null) || null;
+          const effectivePrivacy = targetPhoto?.privacy ?? snapshot?.privacy;
+          const photoRestricted =
+            !actor.isSubnocte &&
+            Boolean(effectivePrivacy) &&
+            !isPublicOrUnlisted(effectivePrivacy);
+
+          return {
+            ...r,
+            photo_restricted: photoRestricted,
+            photo_snapshot: photoRestricted
+              ? {
+                  ...(snapshot || {}),
+                  image_url: '',
+                  title: 'Private / Restricted Post (@subnocte only)',
+                }
+              : snapshot,
+            target_user:
+              typeof r.target_user_id === 'string'
+                ? userMap.get(r.target_user_id) || null
+                : null,
+            target_photo: photoRestricted ? null : targetPhoto,
+          };
+        })
         .sort((a, b) => {
           const aPending = (a as { status?: string }).status === 'pending' ? 0 : 1;
           const bPending = (b as { status?: string }).status === 'pending' ? 0 : 1;
@@ -235,7 +284,14 @@ export default async function handler(req: ApiRequestLike, res: ApiResponseLike)
           return bTime - aTime;
         });
 
-      res.status(200).json({ reports: enriched });
+      res.status(200).json({
+        reports: enriched,
+        isSubnocte: actor.isSubnocte,
+        isW1nterxd: actor.isW1nterxd,
+        isGgez: actor.isGgez,
+        isLeadMod: actor.isLeadMod,
+        actorUsername: actor.username,
+      });
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Failed to load reports.',
@@ -251,6 +307,15 @@ export default async function handler(req: ApiRequestLike, res: ApiResponseLike)
     }
 
     const actor = await resolveAdminActor(req);
+    if (actor.isModBanned) {
+      res.status(403).json({
+        error: formatModBannedError(actor),
+        modBanned: true,
+        modBannedUntil: actor.modBannedUntil,
+        modBanReason: actor.modBanReason,
+      });
+      return;
+    }
     const body = parseJsonBody(req);
     const reportType =
       body.reportType === 'delete_post' ||
@@ -432,7 +497,16 @@ export default async function handler(req: ApiRequestLike, res: ApiResponseLike)
 
   if (req.method === 'PATCH') {
     const actor = await resolveAdminActor(req);
-    if (!isSubnocteAuthorized(token, actor)) {
+    if (actor.isModBanned) {
+      res.status(403).json({
+        error: formatModBannedError(actor),
+        modBanned: true,
+        modBannedUntil: actor.modBannedUntil,
+        modBanReason: actor.modBanReason,
+      });
+      return;
+    }
+    if (!isReviewerAuthorized(token, actor)) {
       res.status(401).json({ error: 'Unauthorized' });
       return;
     }
@@ -494,7 +568,7 @@ export default async function handler(req: ApiRequestLike, res: ApiResponseLike)
         if (reportRow.target_photo_id) {
           const { data: photoRow, error: photoFetchErr } = await supabaseAdmin
             .from('photos')
-            .select('id, storage_path')
+            .select('id, storage_path, privacy')
             .eq('id', reportRow.target_photo_id)
             .maybeSingle();
 
@@ -504,6 +578,13 @@ export default async function handler(req: ApiRequestLike, res: ApiResponseLike)
           }
 
           if (photoRow) {
+            if (!actor.isSubnocte && !isPublicOrUnlisted(photoRow.privacy)) {
+              res.status(403).json({
+                error:
+                  'Only @subnocte can delete private, limited, or followers-only posts.',
+              });
+              return;
+            }
             if (photoRow.storage_path) {
               await supabaseAdmin.storage
                 .from('photos')
@@ -539,6 +620,10 @@ export default async function handler(req: ApiRequestLike, res: ApiResponseLike)
         }
         if (targetProfile.username.trim().toLowerCase() === 'subnocte') {
           res.status(400).json({ error: 'Cannot ban @subnocte.' });
+          return;
+        }
+        if (actor.userId && targetProfile.id === actor.userId) {
+          res.status(400).json({ error: 'Cannot ban your own account.' });
           return;
         }
 

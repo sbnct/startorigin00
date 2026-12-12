@@ -2,6 +2,7 @@ import {
   ApiRequestLike,
   ApiResponseLike,
   extractToken,
+  formatModBannedError,
   getSupabaseAdmin,
   resolveAdminActor,
   verifyAdminToken,
@@ -22,6 +23,16 @@ export default async function handler(req: ApiRequestLike, res: ApiResponseLike)
   try {
     const supabaseAdmin = getSupabaseAdmin();
     const actor = await resolveAdminActor(req);
+
+    if (actor.isModBanned) {
+      res.status(403).json({
+        error: formatModBannedError(actor),
+        modBanned: true,
+        modBannedUntil: actor.modBannedUntil,
+        modBanReason: actor.modBanReason,
+      });
+      return;
+    }
 
     let photosQuery = supabaseAdmin
       .from('photos')
@@ -48,6 +59,10 @@ export default async function handler(req: ApiRequestLike, res: ApiResponseLike)
     res.status(200).json({
       photos: photos || [],
       isSubnocte: actor.isSubnocte,
+      isW1nterxd: actor.isW1nterxd,
+      isGgez: actor.isGgez,
+      isLeadMod: actor.isLeadMod,
+      canModerateDirect: actor.canModerateDirect,
       actorUsername: actor.username,
     });
   } catch (err) {

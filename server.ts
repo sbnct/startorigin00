@@ -220,15 +220,60 @@ function requireAdmin(req: Request, res: Response, next: NextFunction): void {
 
 interface AdminActor {
   isSubnocte: boolean;
+  isW1nterxd: boolean;
+  isGgez: boolean;
+  isLeadMod: boolean;
+  canModerateDirect: boolean;
+  isModBanned: boolean;
+  modBannedUntil: string | null;
+  modBanReason: string;
   username: string | null;
   userId: string | null;
+}
+
+const EMPTY_ACTOR: AdminActor = {
+  isSubnocte: false,
+  isW1nterxd: false,
+  isGgez: false,
+  isLeadMod: false,
+  canModerateDirect: false,
+  isModBanned: false,
+  modBannedUntil: null,
+  modBanReason: '',
+  username: null,
+  userId: null,
+};
+
+function isModBanActive(modBannedUntil: string | null | undefined): boolean {
+  if (!modBannedUntil) return false;
+  const ts = new Date(modBannedUntil).getTime();
+  return Number.isFinite(ts) && ts > Date.now();
+}
+
+function formatModBannedError(actor: AdminActor): string {
+  if (!actor.modBannedUntil) {
+    return 'Your moderation access is currently suspended. You can still use StartOrigin normally.';
+  }
+  const ts = new Date(actor.modBannedUntil).getTime();
+  const isPermanent =
+    Number.isFinite(ts) && ts > Date.now() + 50 * 365 * 24 * 3600_000;
+  const base = isPermanent
+    ? 'Your moderation access has been suspended permanently. You can still use StartOrigin normally.'
+    : `Your moderation access is suspended until ${new Date(
+        actor.modBannedUntil
+      ).toLocaleString()}. You can still use StartOrigin normally.`;
+  return actor.modBanReason ? `${base} Reason: ${actor.modBanReason}` : base;
+}
+
+function isPublicOrUnlisted(privacy: unknown): boolean {
+  return privacy === 'public' || privacy === 'unlisted';
 }
 
 async function resolveAdminActor(req: Request): Promise<AdminActor> {
   const rawHeader = req.headers['x-supabase-token'];
   const supabaseToken = (Array.isArray(rawHeader) ? rawHeader[0] : rawHeader)?.trim();
   if (!supabaseToken || isNonJwtSupabaseKey(supabaseToken)) {
-    return { isSubnocte: false, username: null, userId: null };
+    return { ...EMPTY_ACTOR };
   }
 
   try {
@@ -274,29 +319,70 @@ async function resolveAdminActor(req: Request): Promise<AdminActor> {
     }
 
     if (!verifiedUser?.id) {
-      return { isSubnocte: false, username: null, userId: null };
+      return { ...EMPTY_ACTOR };
     }
 
-    const { data: profile } = await supabaseAdmin
+    let profileData: {
+      username?: string | null;
+      mod_banned_until?: string | null;
+      mod_ban_reason?: string | null;
+    } | null = null;
+
+    const fullProfileRes = await supabaseAdmin
       .from('profiles')
-      .select('username')
+      .select('username, mod_banned_until, mod_ban_reason')
       .eq('id', verifiedUser.id)
       .maybeSingle();
+
+    if (fullProfileRes.error) {
+      const fallbackRes = await supabaseAdmin
+        .from('profiles')
+        .select('username')
+        .eq('id', verifiedUser.id)
+        .maybeSingle();
+      profileData = fallbackRes.data;
+    } else {
+      profileData = fullProfileRes.data;
+    }
 
     const metaUsername =
       typeof verifiedUser.user_metadata?.username === 'string'
         ? verifiedUser.user_metadata.username
         : null;
     const username =
-      typeof profile?.username === 'string' && profile.username.trim()
-        ? profile.username
+      typeof profileData?.username === 'string' && profileData.username.trim()
+        ? profileData.username
         : metaUsername;
-    const isSubnocte = Boolean(
-      username && username.trim().toLowerCase() === 'subnocte'
-    );
-    return { isSubnocte, username, userId: verifiedUser.id };
+    const normalized = (username || '').trim().toLowerCase();
+    const isSubnocte = normalized === 'subnocte';
+    const isW1nterxd = normalized === 'w1nterxd';
+    const isGgez = normalized === 'ggez';
+    const isLeadMod = isW1nterxd || isGgez;
+    const modBannedUntil =
+      typeof profileData?.mod_banned_until === 'string'
+        ? profileData.mod_banned_until
+        : null;
+    const modBanReason =
+      typeof profileData?.mod_ban_reason === 'string'
+        ? profileData.mod_ban_reason
+        : '';
+    const isModBanned = !isSubnocte && isModBanActive(modBannedUntil);
+    const canModerateDirect = isSubnocte || (isLeadMod && !isModBanned);
+
+    return {
+      isSubnocte,
+      isW1nterxd,
+      isGgez,
+      isLeadMod,
+      canModerateDirect,
+      isModBanned,
+      modBannedUntil,
+      modBanReason,
+      username,
+      userId: verifiedUser.id,
+    };
   } catch {
-    return { isSubnocte: false, username: null, userId: null };
+    return { ...EMPTY_ACTOR };
   }
 }
 
@@ -304,7 +390,18 @@ async function startServer() {
   const app = express();
   app.use(express.json());
 
-  app.post('/api/admin/login', (req: Request, res: Response) => {
+  app.post('/api/admin/login', async (req: Request, res: Response) => {
+    const actor = await resolveAdminActor(req);
+    if (actor.isModBanned) {
+      res.status(403).json({
+        error: formatModBannedError(actor),
+        modBanned: true,
+        modBannedUntil: actor.modBannedUntil,
+        modBanReason: actor.modBanReason,
+      });
+      return;
+    }
+
     const expectedPassword = process.env.ADMIN_PASSWORD;
     if (!expectedPassword) {
       res.status(500).json({
@@ -325,13 +422,18 @@ async function startServer() {
 
   app.get('/api/admin/session', async (req: Request, res: Response) => {
     const valid = verifyAdminToken(extractToken(req));
-    const actor = valid
-      ? await resolveAdminActor(req)
-      : { isSubnocte: false, username: null };
+    const actor = valid ? await resolveAdminActor(req) : null;
     res.json({
-      authenticated: valid,
-      isSubnocte: actor.isSubnocte,
-      actorUsername: actor.username,
+      authenticated: valid && !actor?.isModBanned,
+      isSubnocte: Boolean(actor?.isSubnocte),
+      isW1nterxd: Boolean(actor?.isW1nterxd),
+      isGgez: Boolean(actor?.isGgez),
+      isLeadMod: Boolean(actor?.isLeadMod),
+      canModerateDirect: Boolean(actor?.canModerateDirect),
+      isModBanned: Boolean(actor?.isModBanned),
+      modBannedUntil: actor?.modBannedUntil || null,
+      modBanReason: actor?.modBanReason || '',
+      actorUsername: actor?.username || null,
     });
   });
 
@@ -339,6 +441,16 @@ async function startServer() {
     try {
       const supabaseAdmin = getSupabaseAdmin();
       const actor = await resolveAdminActor(req);
+
+      if (actor.isModBanned) {
+        res.status(403).json({
+          error: formatModBannedError(actor),
+          modBanned: true,
+          modBannedUntil: actor.modBannedUntil,
+          modBanReason: actor.modBanReason,
+        });
+        return;
+      }
 
       let photosQuery = supabaseAdmin
         .from('photos')
@@ -365,6 +477,10 @@ async function startServer() {
       res.json({
         photos: photos || [],
         isSubnocte: actor.isSubnocte,
+        isW1nterxd: actor.isW1nterxd,
+        isGgez: actor.isGgez,
+        isLeadMod: actor.isLeadMod,
+        canModerateDirect: actor.canModerateDirect,
         actorUsername: actor.username,
       });
     } catch (err) {
@@ -376,10 +492,18 @@ async function startServer() {
 
   app.delete('/api/admin/photos/:id', requireAdmin, async (req: Request, res: Response) => {
     const actor = await resolveAdminActor(req);
-    if (!actor.isSubnocte) {
+    if (actor.isModBanned) {
       res.status(403).json({
-        error:
-          'Thank you! You can screenshot this post and send it to subnocte, so he can delete it.',
+        error: formatModBannedError(actor),
+        modBanned: true,
+        modBannedUntil: actor.modBannedUntil,
+        modBanReason: actor.modBanReason,
+      });
+      return;
+    }
+    if (!actor.canModerateDirect) {
+      res.status(403).json({
+        error: 'Moderators must submit a delete request for @subnocte, @w1nterxd, or @ggez.',
       });
       return;
     }
@@ -394,7 +518,7 @@ async function startServer() {
       const supabaseAdmin = getSupabaseAdmin();
       const { data: photoRow, error: fetchErr } = await supabaseAdmin
         .from('photos')
-        .select('id, storage_path')
+        .select('id, storage_path, privacy')
         .eq('id', photoId)
         .maybeSingle();
 
@@ -405,6 +529,13 @@ async function startServer() {
 
       if (!photoRow) {
         res.status(404).json({ error: 'Photo not found.' });
+        return;
+      }
+
+      if (!actor.isSubnocte && !isPublicOrUnlisted(photoRow.privacy)) {
+        res.status(403).json({
+          error: 'Only @subnocte can delete private, limited, or followers-only posts.',
+        });
         return;
       }
 
@@ -434,6 +565,16 @@ async function startServer() {
     try {
       const supabaseAdmin = getSupabaseAdmin();
       const actor = await resolveAdminActor(req);
+      if (actor.isModBanned) {
+        res.status(403).json({
+          error: formatModBannedError(actor),
+          modBanned: true,
+          modBannedUntil: actor.modBannedUntil,
+          modBanReason: actor.modBanReason,
+        });
+        return;
+      }
+
       const connectionsFor =
         typeof req.query?.connectionsFor === 'string'
           ? req.query.connectionsFor.trim()
@@ -512,6 +653,10 @@ async function startServer() {
       res.json({
         users: users || [],
         isSubnocte: actor.isSubnocte,
+        isW1nterxd: actor.isW1nterxd,
+        isGgez: actor.isGgez,
+        isLeadMod: actor.isLeadMod,
+        canModerateDirect: actor.canModerateDirect,
         actorUsername: actor.username,
       });
     } catch (err) {
@@ -523,9 +668,12 @@ async function startServer() {
 
   app.post('/api/admin/users', requireAdmin, async (req: Request, res: Response) => {
     const actor = await resolveAdminActor(req);
-    if (!actor.isSubnocte) {
+    if (actor.isModBanned) {
       res.status(403).json({
-        error: 'Only @subnocte can ban or unban users.',
+        error: formatModBannedError(actor),
+        modBanned: true,
+        modBannedUntil: actor.modBannedUntil,
+        modBanReason: actor.modBanReason,
       });
       return;
     }
@@ -533,14 +681,104 @@ async function startServer() {
     const body = (req.body || {}) as {
       userId?: unknown;
       unban?: unknown;
+      modBan?: unknown;
+      modUnban?: unknown;
       permanent?: unknown;
       durationHours?: unknown;
       reason?: unknown;
     };
 
     const userId = typeof body.userId === 'string' ? body.userId.trim() : '';
-    if (!userId) {
-      res.status(400).json({ error: 'User ID is required.' });
+    if (!userId || !isValidUuid(userId)) {
+      res.status(400).json({ error: 'Valid User ID is required.' });
+      return;
+    }
+
+    const isModBanRequest = body.modBan === true || body.modUnban === true;
+    if (isModBanRequest) {
+      if (!actor.isSubnocte) {
+        res.status(403).json({
+          error: 'Only @subnocte can ban or unban moderators.',
+        });
+        return;
+      }
+
+      const modUnban = body.modUnban === true;
+      const permanent = body.permanent === true;
+      const durationHours = Number(body.durationHours);
+      const reason =
+        typeof body.reason === 'string' ? body.reason.trim().slice(0, 280) : '';
+
+      let modBannedUntilIso: string | null = null;
+      if (!modUnban) {
+        if (permanent) {
+          modBannedUntilIso = new Date(
+            Date.now() + 876000 * 3600_000
+          ).toISOString();
+        } else {
+          if (!Number.isFinite(durationHours) || durationHours <= 0) {
+            res.status(400).json({ error: 'Enter a valid moderator ban duration.' });
+            return;
+          }
+          const clampedHours = Math.min(durationHours, 876000);
+          const minutes = Math.max(1, Math.round(clampedHours * 60));
+          modBannedUntilIso = new Date(Date.now() + minutes * 60_000).toISOString();
+        }
+      }
+
+      try {
+        const supabaseAdmin = getSupabaseAdmin();
+        const { data: targetProfile } = await supabaseAdmin
+          .from('profiles')
+          .select('id, username')
+          .eq('id', userId)
+          .maybeSingle();
+
+        if (!targetProfile) {
+          res.status(404).json({ error: 'User not found.' });
+          return;
+        }
+        if (targetProfile.username.trim().toLowerCase() === 'subnocte') {
+          res.status(400).json({ error: 'Cannot moderation-ban @subnocte.' });
+          return;
+        }
+
+        const { data: updatedUser, error: profErr } = await supabaseAdmin
+          .from('profiles')
+          .update({
+            mod_banned_until: modBannedUntilIso,
+            mod_ban_reason: modUnban ? '' : reason,
+          })
+          .eq('id', userId)
+          .select('*')
+          .maybeSingle();
+
+        if (profErr) {
+          if (profErr.message?.toLowerCase().includes('mod_banned_until')) {
+            res.status(400).json({
+              error:
+                'Moderator ban columns are missing on profiles. Run the updated SQL script in your Supabase SQL Editor first.',
+            });
+            return;
+          }
+          res.status(500).json({ error: profErr.message });
+          return;
+        }
+
+        res.json({ user: updatedUser });
+      } catch (err) {
+        res.status(500).json({
+          error:
+            err instanceof Error ? err.message : 'Failed to update moderator status.',
+        });
+      }
+      return;
+    }
+
+    if (!actor.canModerateDirect) {
+      res.status(403).json({
+        error: 'Only @subnocte, @w1nterxd, and @ggez can ban or unban users.',
+      });
       return;
     }
 
@@ -555,7 +793,7 @@ async function startServer() {
 
     if (!unban) {
       if (permanent) {
-        const permanentHours = 876000; // 100 years
+        const permanentHours = 876000;
         bannedUntilIso = new Date(Date.now() + permanentHours * 3600_000).toISOString();
         authBanDuration = `${permanentHours}h`;
       } else {
@@ -572,6 +810,25 @@ async function startServer() {
 
     try {
       const supabaseAdmin = getSupabaseAdmin();
+
+      const { data: targetProfile } = await supabaseAdmin
+        .from('profiles')
+        .select('id, username')
+        .eq('id', userId)
+        .maybeSingle();
+
+      if (!targetProfile) {
+        res.status(404).json({ error: 'User not found.' });
+        return;
+      }
+      if (!unban && targetProfile.username.trim().toLowerCase() === 'subnocte') {
+        res.status(400).json({ error: 'Cannot ban @subnocte.' });
+        return;
+      }
+      if (!unban && actor.userId && targetProfile.id === actor.userId) {
+        res.status(400).json({ error: 'Cannot ban your own account.' });
+        return;
+      }
 
       const { data: updatedUser, error: profErr } = await supabaseAdmin
         .from('profiles')
@@ -620,26 +877,43 @@ async function startServer() {
 
   app.post('/api/admin/subnocte-login', async (req: Request, res: Response) => {
     const actor = await resolveAdminActor(req);
-    if (!actor.isSubnocte || !actor.userId) {
+    if (actor.isModBanned) {
       res.status(403).json({
-        error: 'Only @subnocte can access the Subnocte moderation panel.',
+        error: formatModBannedError(actor),
+        modBanned: true,
+        modBannedUntil: actor.modBannedUntil,
+        modBanReason: actor.modBanReason,
+      });
+      return;
+    }
+    if (!actor.canModerateDirect || !actor.userId) {
+      res.status(403).json({
+        error: 'Only @subnocte, @w1nterxd, and @ggez can access the review panel.',
       });
       return;
     }
 
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
     if (!verifySubnoctePanelPassword(password)) {
-      res.status(401).json({ error: 'Invalid Subnocte panel password.' });
+      res.status(401).json({ error: 'Invalid panel password.' });
       return;
     }
 
     const token = signSubnocteToken(actor.userId);
-    res.json({ token, username: actor.username });
+    res.json({
+      token,
+      username: actor.username,
+      isSubnocte: actor.isSubnocte,
+      isW1nterxd: actor.isW1nterxd,
+      isGgez: actor.isGgez,
+      isLeadMod: actor.isLeadMod,
+    });
   });
 
-  const isSubnocteReportsAuthorized = (token: string | null, actor: AdminActor) =>
+  const isReviewerAuthorized = (token: string | null, actor: AdminActor) =>
     Boolean(
-      actor.isSubnocte &&
+      actor.canModerateDirect &&
+        !actor.isModBanned &&
         actor.userId &&
         (verifySubnocteToken(token, actor.userId) || verifyAdminToken(token))
     );
@@ -659,7 +933,16 @@ async function startServer() {
   app.get('/api/admin/reports', async (req: Request, res: Response) => {
     const token = extractToken(req);
     const actor = await resolveAdminActor(req);
-    if (!isSubnocteReportsAuthorized(token, actor)) {
+    if (actor.isModBanned) {
+      res.status(403).json({
+        error: formatModBannedError(actor),
+        modBanned: true,
+        modBannedUntil: actor.modBannedUntil,
+        modBanReason: actor.modBanReason,
+      });
+      return;
+    }
+    if (!isReviewerAuthorized(token, actor)) {
       res.status(401).json({ error: 'Unauthorized' });
       return;
     }
@@ -681,6 +964,16 @@ async function startServer() {
           return;
         }
 
+        let photosQuery = supabaseAdmin
+          .from('photos')
+          .select('*')
+          .eq('user_id', inspectUserId)
+          .order('created_at', { ascending: false })
+          .limit(40);
+        if (!actor.isSubnocte) {
+          photosQuery = photosQuery.in('privacy', ['public', 'unlisted']);
+        }
+
         const [profileRes, photosRes, followersRes, followingRes, restrictedRes] =
           await Promise.all([
             supabaseAdmin
@@ -688,33 +981,34 @@ async function startServer() {
               .select('*')
               .eq('id', inspectUserId)
               .maybeSingle(),
-            supabaseAdmin
-              .from('photos')
-              .select('*')
-              .eq('user_id', inspectUserId)
-              .order('created_at', { ascending: false })
-              .limit(40),
-            supabaseAdmin
-              .from('subscriptions')
-              .select(
-                'subscriber_id, profiles:subscriber_id (id, name, username, avatar_url, is_verified)'
-              )
-              .eq('target_user_id', inspectUserId)
-              .order('created_at', { ascending: false }),
-            supabaseAdmin
-              .from('subscriptions')
-              .select(
-                'target_user_id, profiles:target_user_id (id, name, username, avatar_url, is_verified)'
-              )
-              .eq('subscriber_id', inspectUserId)
-              .order('created_at', { ascending: false }),
-            supabaseAdmin
-              .from('subscription_restrictions')
-              .select(
-                'restricted_user_id, profiles:restricted_user_id (id, name, username, avatar_url, is_verified)'
-              )
-              .eq('owner_id', inspectUserId)
-              .order('created_at', { ascending: false }),
+            photosQuery,
+            actor.isSubnocte
+              ? supabaseAdmin
+                  .from('subscriptions')
+                  .select(
+                    'subscriber_id, profiles:subscriber_id (id, name, username, avatar_url, is_verified)'
+                  )
+                  .eq('target_user_id', inspectUserId)
+                  .order('created_at', { ascending: false })
+              : Promise.resolve({ data: [], error: null }),
+            actor.isSubnocte
+              ? supabaseAdmin
+                  .from('subscriptions')
+                  .select(
+                    'target_user_id, profiles:target_user_id (id, name, username, avatar_url, is_verified)'
+                  )
+                  .eq('subscriber_id', inspectUserId)
+                  .order('created_at', { ascending: false })
+              : Promise.resolve({ data: [], error: null }),
+            actor.isSubnocte
+              ? supabaseAdmin
+                  .from('subscription_restrictions')
+                  .select(
+                    'restricted_user_id, profiles:restricted_user_id (id, name, username, avatar_url, is_verified)'
+                  )
+                  .eq('owner_id', inspectUserId)
+                  .order('created_at', { ascending: false })
+              : Promise.resolve({ data: [], error: null }),
           ]);
 
         if (profileRes.error) {
@@ -734,9 +1028,10 @@ async function startServer() {
         res.json({
           user: profileRes.data,
           photos: photosRes.data || [],
-          followers: mapProfiles(followersRes.data),
-          following: mapProfiles(followingRes.data),
-          restricted: mapProfiles(restrictedRes.data),
+          followers: actor.isSubnocte ? mapProfiles(followersRes.data) : [],
+          following: actor.isSubnocte ? mapProfiles(followingRes.data) : [],
+          restricted: actor.isSubnocte ? mapProfiles(restrictedRes.data) : [],
+          canViewConnections: actor.isSubnocte,
         });
         return;
       }
@@ -764,6 +1059,12 @@ async function startServer() {
         }
         if (!photo) {
           res.status(404).json({ error: 'Post not found (it may already be deleted).' });
+          return;
+        }
+        if (!actor.isSubnocte && !isPublicOrUnlisted(photo.privacy)) {
+          res.status(403).json({
+            error: 'Only @subnocte can view private, limited, or followers-only photos.',
+          });
           return;
         }
 
@@ -803,7 +1104,7 @@ async function startServer() {
           ? supabaseAdmin
               .from('profiles')
               .select(
-                'id, name, username, email, bio, avatar_url, is_verified, banned_until, ban_reason, created_at'
+                'id, name, username, email, bio, avatar_url, is_verified, banned_until, ban_reason, mod_banned_until, mod_ban_reason, created_at'
               )
               .in('id', userIds)
           : Promise.resolve({ data: [], error: null }),
@@ -830,17 +1131,36 @@ async function startServer() {
       }
 
       const enriched = reports
-        .map((r) => ({
-          ...r,
-          target_user:
-            typeof r.target_user_id === 'string'
-              ? userMap.get(r.target_user_id) || null
-              : null,
-          target_photo:
+        .map((r) => {
+          const targetPhoto =
             typeof r.target_photo_id === 'string'
-              ? photoMap.get(r.target_photo_id) || null
-              : null,
-        }))
+              ? (photoMap.get(r.target_photo_id) as Record<string, unknown> | undefined) ||
+                null
+              : null;
+          const snapshot = (r.photo_snapshot as Record<string, unknown> | null) || null;
+          const effectivePrivacy = targetPhoto?.privacy ?? snapshot?.privacy;
+          const photoRestricted =
+            !actor.isSubnocte &&
+            Boolean(effectivePrivacy) &&
+            !isPublicOrUnlisted(effectivePrivacy);
+
+          return {
+            ...r,
+            photo_restricted: photoRestricted,
+            photo_snapshot: photoRestricted
+              ? {
+                  ...(snapshot || {}),
+                  image_url: '',
+                  title: 'Private / Restricted Post (@subnocte only)',
+                }
+              : snapshot,
+            target_user:
+              typeof r.target_user_id === 'string'
+                ? userMap.get(r.target_user_id) || null
+                : null,
+            target_photo: photoRestricted ? null : targetPhoto,
+          };
+        })
         .sort((a, b) => {
           const aPending = (a as { status?: string }).status === 'pending' ? 0 : 1;
           const bPending = (b as { status?: string }).status === 'pending' ? 0 : 1;
@@ -850,7 +1170,14 @@ async function startServer() {
           return bTime - aTime;
         });
 
-      res.json({ reports: enriched });
+      res.json({
+        reports: enriched,
+        isSubnocte: actor.isSubnocte,
+        isW1nterxd: actor.isW1nterxd,
+        isGgez: actor.isGgez,
+        isLeadMod: actor.isLeadMod,
+        actorUsername: actor.username,
+      });
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Failed to load reports.',
@@ -860,6 +1187,15 @@ async function startServer() {
 
   app.post('/api/admin/reports', requireAdmin, async (req: Request, res: Response) => {
     const actor = await resolveAdminActor(req);
+    if (actor.isModBanned) {
+      res.status(403).json({
+        error: formatModBannedError(actor),
+        modBanned: true,
+        modBannedUntil: actor.modBannedUntil,
+        modBanReason: actor.modBanReason,
+      });
+      return;
+    }
     const body = (req.body || {}) as Record<string, unknown>;
     const reportType =
       body.reportType === 'delete_post' ||
@@ -1041,7 +1377,16 @@ async function startServer() {
   app.patch('/api/admin/reports', async (req: Request, res: Response) => {
     const token = extractToken(req);
     const actor = await resolveAdminActor(req);
-    if (!isSubnocteReportsAuthorized(token, actor)) {
+    if (actor.isModBanned) {
+      res.status(403).json({
+        error: formatModBannedError(actor),
+        modBanned: true,
+        modBannedUntil: actor.modBannedUntil,
+        modBanReason: actor.modBanReason,
+      });
+      return;
+    }
+    if (!isReviewerAuthorized(token, actor)) {
       res.status(401).json({ error: 'Unauthorized' });
       return;
     }
@@ -1103,7 +1448,7 @@ async function startServer() {
         if (reportRow.target_photo_id) {
           const { data: photoRow, error: photoFetchErr } = await supabaseAdmin
             .from('photos')
-            .select('id, storage_path')
+            .select('id, storage_path, privacy')
             .eq('id', reportRow.target_photo_id)
             .maybeSingle();
 
@@ -1113,6 +1458,13 @@ async function startServer() {
           }
 
           if (photoRow) {
+            if (!actor.isSubnocte && !isPublicOrUnlisted(photoRow.privacy)) {
+              res.status(403).json({
+                error:
+                  'Only @subnocte can delete private, limited, or followers-only posts.',
+              });
+              return;
+            }
             if (photoRow.storage_path) {
               await supabaseAdmin.storage
                 .from('photos')
@@ -1148,6 +1500,10 @@ async function startServer() {
         }
         if (targetProfile.username.trim().toLowerCase() === 'subnocte') {
           res.status(400).json({ error: 'Cannot ban @subnocte.' });
+          return;
+        }
+        if (actor.userId && targetProfile.id === actor.userId) {
+          res.status(400).json({ error: 'Cannot ban your own account.' });
           return;
         }
 

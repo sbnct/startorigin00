@@ -2,6 +2,7 @@ import {
   ApiRequestLike,
   ApiResponseLike,
   extractToken,
+  formatModBannedError,
   getSupabaseAdmin,
   resolveAdminActor,
   verifyAdminToken,
@@ -20,10 +21,18 @@ export default async function handler(req: ApiRequestLike, res: ApiResponseLike)
   }
 
   const actor = await resolveAdminActor(req);
-  if (!actor.isSubnocte) {
+  if (actor.isModBanned) {
     res.status(403).json({
-      error:
-        'Thank you! You can screenshot this post and send it to subnocte, so he can delete it.',
+      error: formatModBannedError(actor),
+      modBanned: true,
+      modBannedUntil: actor.modBannedUntil,
+      modBanReason: actor.modBanReason,
+    });
+    return;
+  }
+  if (!actor.canModerateDirect) {
+    res.status(403).json({
+      error: 'Moderators must submit a delete request for @subnocte, @w1nterxd, or @ggez.',
     });
     return;
   }
@@ -44,7 +53,7 @@ export default async function handler(req: ApiRequestLike, res: ApiResponseLike)
     const supabaseAdmin = getSupabaseAdmin();
     const { data: photoRow, error: fetchErr } = await supabaseAdmin
       .from('photos')
-      .select('id, storage_path')
+      .select('id, storage_path, privacy')
       .eq('id', photoId)
       .maybeSingle();
 
@@ -55,6 +64,17 @@ export default async function handler(req: ApiRequestLike, res: ApiResponseLike)
 
     if (!photoRow) {
       res.status(404).json({ error: 'Photo not found.' });
+      return;
+    }
+
+    if (
+      !actor.isSubnocte &&
+      photoRow.privacy !== 'public' &&
+      photoRow.privacy !== 'unlisted'
+    ) {
+      res.status(403).json({
+        error: 'Only @subnocte can delete private, limited, or followers-only posts.',
+      });
       return;
     }
 

@@ -9,6 +9,7 @@ import {
   RefreshCw,
   Search,
   Shield,
+  ShieldOff,
   Trash2,
   Users,
   X,
@@ -29,7 +30,7 @@ interface AdminViewProps {
 }
 
 type AdminTab = 'posts' | 'users';
-type UserFilter = 'all' | 'banned';
+type UserFilter = 'all' | 'banned' | 'mod_banned';
 type ConnectionTab = 'followers' | 'following' | 'restricted';
 type BanPreset = '1h' | '24h' | '72h' | '168h' | '720h' | 'permanent' | 'custom';
 type CustomUnit = 'hours' | 'days';
@@ -37,7 +38,7 @@ type BanTargetUser = Pick<
   Profile,
   'id' | 'name' | 'username' | 'avatar_url' | 'is_verified'
 > &
-  Partial<Pick<Profile, 'banned_until' | 'ban_reason'>>;
+  Partial<Pick<Profile, 'banned_until' | 'ban_reason' | 'mod_banned_until' | 'mod_ban_reason'>>;
 
 const ADMIN_TOKEN_STORAGE_KEY = 'startorigin_admin_token';
 
@@ -96,6 +97,9 @@ export const AdminView: React.FC<AdminViewProps> = ({
   const [authLoading, setAuthLoading] = useState(false);
 
   const [isSubnocte, setIsSubnocte] = useState(false);
+  const [canModerateDirect, setCanModerateDirect] = useState(false);
+  const [serverActorUsername, setServerActorUsername] = useState<string | null>(null);
+  const [modSuspendedMessage, setModSuspendedMessage] = useState<string | null>(null);
   const [actorResolved, setActorResolved] = useState(false);
   const [adminTab, setAdminTab] = useState<AdminTab>('posts');
   const [photos, setPhotos] = useState<PhotoWithAuthor[]>([]);
@@ -129,6 +133,13 @@ export const AdminView: React.FC<AdminViewProps> = ({
   const [banReason, setBanReason] = useState('');
   const [banBusyId, setBanBusyId] = useState<string | null>(null);
 
+  const [modBanModalUser, setModBanModalUser] = useState<BanTargetUser | null>(null);
+  const [modBanPreset, setModBanPreset] = useState<BanPreset>('24h');
+  const [modCustomValue, setModCustomValue] = useState('12');
+  const [modCustomUnit, setModCustomUnit] = useState<CustomUnit>('hours');
+  const [modBanReason, setModBanReason] = useState('');
+  const [modBanBusyId, setModBanBusyId] = useState<string | null>(null);
+
   const [connectionsUser, setConnectionsUser] = useState<BanTargetUser | null>(null);
   const [connectionsTab, setConnectionsTab] = useState<ConnectionTab>('followers');
   const [connectionsLoading, setConnectionsLoading] = useState(false);
@@ -154,6 +165,8 @@ export const AdminView: React.FC<AdminViewProps> = ({
   const clearToken = useCallback(() => {
     setToken(null);
     setIsSubnocte(false);
+    setCanModerateDirect(false);
+    setServerActorUsername(null);
     setActorResolved(false);
     try {
       sessionStorage.removeItem(ADMIN_TOKEN_STORAGE_KEY);
@@ -215,11 +228,25 @@ export const AdminView: React.FC<AdminViewProps> = ({
         return;
       }
       const data = await readJsonSafe(res);
+      if (res.status === 403 && data.modBanned) {
+        clearToken();
+        setModSuspendedMessage(
+          data.error ||
+            'Your moderation access is suspended. You can still use StartOrigin normally.'
+        );
+        return;
+      }
       if (!res.ok) {
         setError(data.error || `Failed to load posts (HTTP ${res.status}).`);
         return;
       }
       setIsSubnocte(data.isSubnocte === true);
+      setCanModerateDirect(
+        data.canModerateDirect === true || data.isSubnocte === true
+      );
+      if (typeof data.actorUsername === 'string' && data.actorUsername.trim()) {
+        setServerActorUsername(data.actorUsername.trim());
+      }
       setActorResolved(true);
       setPhotos((data.photos as PhotoWithAuthor[]) || []);
     } catch {
@@ -243,6 +270,14 @@ export const AdminView: React.FC<AdminViewProps> = ({
         return;
       }
       const data = await readJsonSafe(res);
+      if (res.status === 403 && data.modBanned) {
+        clearToken();
+        setModSuspendedMessage(
+          data.error ||
+            'Your moderation access is suspended. You can still use StartOrigin normally.'
+        );
+        return;
+      }
       if (!res.ok) {
         setError((prev) => prev || data.error || `Failed to load users (HTTP ${res.status}).`);
         return;
@@ -250,6 +285,12 @@ export const AdminView: React.FC<AdminViewProps> = ({
       if (typeof data.isSubnocte === 'boolean') {
         setIsSubnocte(data.isSubnocte);
         setActorResolved(true);
+      }
+      if (typeof data.canModerateDirect === 'boolean') {
+        setCanModerateDirect(data.canModerateDirect);
+      }
+      if (typeof data.actorUsername === 'string' && data.actorUsername.trim()) {
+        setServerActorUsername(data.actorUsername.trim());
       }
       setUsers((data.users as Profile[]) || []);
     } catch {
@@ -271,19 +312,28 @@ export const AdminView: React.FC<AdminViewProps> = ({
   }, [token, refreshAll]);
 
   useEffect(() => {
-    if (!banModalUser && !reportModal && !connectionsUser) {
+    if (!banModalUser && !modBanModalUser && !reportModal && !connectionsUser) {
       return;
     }
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !banBusyId && !reportSubmitting) {
+      if (e.key === 'Escape' && !banBusyId && !modBanBusyId && !reportSubmitting) {
         setBanModalUser(null);
+        setModBanModalUser(null);
         setReportModal(null);
         setConnectionsUser(null);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [banModalUser, reportModal, connectionsUser, banBusyId, reportSubmitting]);
+  }, [
+    banModalUser,
+    modBanModalUser,
+    reportModal,
+    connectionsUser,
+    banBusyId,
+    modBanBusyId,
+    reportSubmitting,
+  ]);
 
   const openConnectionsModal = useCallback(
     async (
@@ -335,18 +385,27 @@ export const AdminView: React.FC<AdminViewProps> = ({
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError(null);
+    setModSuspendedMessage(null);
     if (!password) {
       setAuthError('Enter the admin password.');
       return;
     }
     setAuthLoading(true);
     try {
+      const headers = await getAuthHeaders(true);
       const res = await fetch('/api/admin/login', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({ password }),
       });
       const data = await readJsonSafe(res);
+      if (res.status === 403 && data.modBanned) {
+        setModSuspendedMessage(
+          data.error ||
+            'Your moderation access is suspended. You can still use StartOrigin normally.'
+        );
+        return;
+      }
       if (!res.ok || !data.token) {
         setAuthError(
           data.error || `Authentication failed (HTTP ${res.status}).`
@@ -458,6 +517,15 @@ export const AdminView: React.FC<AdminViewProps> = ({
         return;
       }
       const data = await readJsonSafe(res);
+      if (res.status === 403 && data.modBanned) {
+        clearToken();
+        setReportModal(null);
+        setModSuspendedMessage(
+          data.error ||
+            'Your moderation access is suspended. You can still use StartOrigin normally.'
+        );
+        return;
+      }
       if (!res.ok) {
         setReportError(data.error || `Failed to send report (HTTP ${res.status}).`);
         return;
@@ -471,8 +539,8 @@ export const AdminView: React.FC<AdminViewProps> = ({
       setReportReason('');
       setNotice(
         reportModal.type === 'unban_user'
-          ? `Sent unban request for ${targetLabel} to @subnocte.`
-          : `Sent report for ${targetLabel} to @subnocte.`
+          ? `Sent unban request for ${targetLabel} to @subnocte, @w1nterxd & @ggez.`
+          : `Sent report for ${targetLabel} to @subnocte, @w1nterxd & @ggez.`
       );
     } catch {
       setReportError('Network error while sending report.');
@@ -483,7 +551,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
 
   const handleDeletePost = async (photo: PhotoWithAuthor) => {
     if (!token) return;
-    if (!isSubnocte) {
+    if (!canModerateDirect) {
       setConfirmDeleteId(null);
       openReportDeleteModal(photo);
       return;
@@ -502,12 +570,21 @@ export const AdminView: React.FC<AdminViewProps> = ({
         clearToken();
         return;
       }
+      const data = await readJsonSafe(res);
       if (res.status === 403) {
+        if (data.modBanned) {
+          clearToken();
+          setConfirmDeleteId(null);
+          setModSuspendedMessage(
+            data.error ||
+              'Your moderation access is suspended. You can still use StartOrigin normally.'
+          );
+          return;
+        }
         setConfirmDeleteId(null);
         openReportDeleteModal(photo);
         return;
       }
-      const data = await readJsonSafe(res);
       if (!res.ok) {
         setError(data.error || `Failed to delete post (HTTP ${res.status}).`);
         return;
@@ -523,7 +600,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
   };
 
   const openBanModal = (targetUser: BanTargetUser) => {
-    if (!isSubnocte) {
+    if (!canModerateDirect) {
       openReportBanModal(targetUser);
       return;
     }
@@ -592,6 +669,15 @@ export const AdminView: React.FC<AdminViewProps> = ({
         return;
       }
       const data = await readJsonSafe(res);
+      if (res.status === 403 && data.modBanned) {
+        clearToken();
+        setBanModalUser(null);
+        setModSuspendedMessage(
+          data.error ||
+            'Your moderation access is suspended. You can still use StartOrigin normally.'
+        );
+        return;
+      }
       if (!res.ok || !data.user) {
         setError(data.error || `Failed to ban user (HTTP ${res.status}).`);
         return;
@@ -614,7 +700,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
 
   const handleUnbanUser = async (targetUser: BanTargetUser) => {
     if (!token) return;
-    if (!isSubnocte) {
+    if (!canModerateDirect) {
       openReportUnbanModal(targetUser);
       return;
     }
@@ -636,6 +722,15 @@ export const AdminView: React.FC<AdminViewProps> = ({
         return;
       }
       const data = await readJsonSafe(res);
+      if (res.status === 403 && data.modBanned) {
+        clearToken();
+        setBanModalUser(null);
+        setModSuspendedMessage(
+          data.error ||
+            'Your moderation access is suspended. You can still use StartOrigin normally.'
+        );
+        return;
+      }
       if (!res.ok || !data.user) {
         setError(data.error || `Failed to unban user (HTTP ${res.status}).`);
         return;
@@ -653,6 +748,119 @@ export const AdminView: React.FC<AdminViewProps> = ({
     }
   };
 
+  const openModBanModal = (targetUser: BanTargetUser) => {
+    if (!isSubnocte) return;
+    const existing: BanTargetUser =
+      users.find((u) => u.id === targetUser.id) || targetUser;
+    setModBanModalUser(existing);
+    setModBanPreset(isPermanentBan(existing.mod_banned_until) ? 'permanent' : '24h');
+    setModCustomValue('12');
+    setModCustomUnit('hours');
+    setModBanReason(existing.mod_ban_reason || '');
+    setError(null);
+  };
+
+  const handleApplyModBan = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!token || !modBanModalUser || !isSubnocte) return;
+
+    const permanent = modBanPreset === 'permanent';
+    let durationHours = 24;
+
+    if (!permanent) {
+      if (modBanPreset === 'custom') {
+        const numeric = Number(modCustomValue);
+        if (!Number.isFinite(numeric) || numeric <= 0) {
+          setError('Enter a valid custom moderator ban duration.');
+          return;
+        }
+        durationHours = modCustomUnit === 'days' ? numeric * 24 : numeric;
+      } else {
+        durationHours =
+          BAN_PRESET_OPTIONS.find((opt) => opt.id === modBanPreset)?.hours || 24;
+      }
+    }
+
+    setModBanBusyId(modBanModalUser.id);
+    setError(null);
+    setNotice(null);
+    try {
+      const headers = await getAuthHeaders(true);
+      const res = await fetch('/api/admin/users', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          userId: modBanModalUser.id,
+          modBan: true,
+          permanent,
+          durationHours: permanent ? undefined : durationHours,
+          reason: modBanReason.trim(),
+        }),
+      });
+      if (res.status === 401) {
+        clearToken();
+        return;
+      }
+      const data = await readJsonSafe(res);
+      if (!res.ok || !data.user) {
+        setError(data.error || `Failed to ban moderator (HTTP ${res.status}).`);
+        return;
+      }
+
+      const updated = data.user as Profile;
+      syncUpdatedUser(updated);
+      setModBanModalUser(null);
+      setNotice(
+        permanent
+          ? `Suspended moderation access for @${updated.username} permanently.`
+          : `Suspended moderation access for @${updated.username} until ${formatBanExpiry(
+              updated.mod_banned_until || ''
+            )}.`
+      );
+    } catch {
+      setError('Network error while updating moderator status.');
+    } finally {
+      setModBanBusyId(null);
+    }
+  };
+
+  const handleUnbanMod = async (targetUser: BanTargetUser) => {
+    if (!token || !isSubnocte) return;
+    setModBanBusyId(targetUser.id);
+    setError(null);
+    setNotice(null);
+    try {
+      const headers = await getAuthHeaders(true);
+      const res = await fetch('/api/admin/users', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          userId: targetUser.id,
+          modUnban: true,
+        }),
+      });
+      if (res.status === 401) {
+        clearToken();
+        return;
+      }
+      const data = await readJsonSafe(res);
+      if (!res.ok || !data.user) {
+        setError(data.error || `Failed to unban moderator (HTTP ${res.status}).`);
+        return;
+      }
+      const updated = data.user as Profile;
+      syncUpdatedUser(updated);
+      if (modBanModalUser?.id === updated.id) {
+        setModBanModalUser(null);
+      }
+      setNotice(`Restored moderation access for @${updated.username}.`);
+    } catch {
+      setError('Network error while restoring moderator access.');
+    } finally {
+      setModBanBusyId(null);
+    }
+  };
+
   const userMap = useMemo(() => {
     const map = new Map<string, Profile>();
     for (const u of users) {
@@ -663,6 +871,11 @@ export const AdminView: React.FC<AdminViewProps> = ({
 
   const bannedUsersCount = useMemo(
     () => users.filter((u) => isBanActive(u.banned_until)).length,
+    [users]
+  );
+
+  const modBannedUsersCount = useMemo(
+    () => users.filter((u) => isBanActive(u.mod_banned_until)).length,
     [users]
   );
 
@@ -693,6 +906,9 @@ export const AdminView: React.FC<AdminViewProps> = ({
       if (userFilter === 'banned' && !isBanActive(u.banned_until)) {
         return false;
       }
+      if (userFilter === 'mod_banned' && !isBanActive(u.mod_banned_until)) {
+        return false;
+      }
       if (!q) return true;
       return (
         u.name.toLowerCase().includes(q) ||
@@ -701,6 +917,34 @@ export const AdminView: React.FC<AdminViewProps> = ({
       );
     });
   }, [users, userFilter, query]);
+
+  if (modSuspendedMessage) {
+    return (
+      <div className="min-h-screen bg-white text-[#0A0A0A] flex flex-col items-center justify-center px-4 py-12">
+        <div className="w-full max-w-md bg-white border border-black/[0.08] rounded-3xl p-6 sm:p-8 shadow-sm text-center space-y-5">
+          <div className="w-12 h-12 rounded-2xl bg-amber-50 border border-amber-200 text-amber-700 flex items-center justify-center mx-auto">
+            <ShieldOff className="w-5 h-5" strokeWidth={1.75} />
+          </div>
+          <div className="space-y-1.5">
+            <h1 className="text-xl font-semibold tracking-tight text-[#0A0A0A]">
+              Moderation Access Suspended
+            </h1>
+            <p className="text-xs text-[#737373] leading-relaxed">
+              {modSuspendedMessage}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onExitAdmin}
+            className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-[#0A0A0A] text-white text-xs font-medium hover:bg-black/85 transition-colors inline-flex items-center justify-center gap-2"
+          >
+            <ArrowLeft className="w-3.5 h-3.5" />
+            <span>Back to StartOrigin</span>
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   if (!token) {
     return (
@@ -779,7 +1023,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
                 </h1>
                 <span
                   className={`px-2.5 py-0.5 rounded-full text-[11px] font-medium border ${
-                    isSubnocte
+                    canModerateDirect
                       ? 'bg-[#0A0A0A] text-white border-[#0A0A0A]'
                       : 'bg-[#F5F5F7] text-[#737373] border-black/[0.08]'
                   }`}
@@ -788,8 +1032,10 @@ export const AdminView: React.FC<AdminViewProps> = ({
                     ? 'Verifying access...'
                     : isSubnocte
                     ? '@subnocte · Owner'
-                    : currentUserUsername
-                    ? `@${currentUserUsername} · View Only`
+                    : canModerateDirect
+                    ? `@${(serverActorUsername || currentUserUsername || 'lead_mod').trim().toLowerCase()} · Lead Mod`
+                    : (serverActorUsername || currentUserUsername)
+                    ? `@${(serverActorUsername || currentUserUsername || '').trim()} · Moderator`
                     : 'Moderator View'}
                 </span>
               </div>
@@ -797,7 +1043,10 @@ export const AdminView: React.FC<AdminViewProps> = ({
                 {visiblePhotos.length} {visiblePhotos.length === 1 ? 'post' : 'posts'} · {users.length}{' '}
                 {users.length === 1 ? 'user' : 'users'}
                 {bannedUsersCount > 0 ? ` · ${bannedUsersCount} banned` : ''}
-                {!isSubnocte ? ' · Restricted posts hidden' : ''}
+                {isSubnocte && modBannedUsersCount > 0
+                  ? ` · ${modBannedUsersCount} mod banned`
+                  : ''}
+                {!isSubnocte ? ' · Private posts hidden' : ''}
               </p>
             </div>
           </div>
@@ -821,7 +1070,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
               className="min-h-[40px] px-4 py-2 rounded-xl bg-[#F5F5F7] hover:bg-black/[0.08] text-xs font-medium text-[#0A0A0A] inline-flex items-center gap-1.5 transition-colors"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
-              <span>App</span>
+              <span>{canModerateDirect ? 'Reports' : 'App'}</span>
             </button>
 
             <button
@@ -864,6 +1113,14 @@ export const AdminView: React.FC<AdminViewProps> = ({
               items={[
                 { id: 'all', label: 'All' },
                 { id: 'banned', label: `Banned (${bannedUsersCount})` },
+                ...(isSubnocte
+                  ? [
+                      {
+                        id: 'mod_banned' as const,
+                        label: `Mod Banned (${modBannedUsersCount})`,
+                      },
+                    ]
+                  : []),
               ]}
             />
           )}
@@ -1011,7 +1268,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2 shrink-0 self-end sm:self-center">
-                        {author && !isConfirming && authorBanned && !isSubnocte && (
+                        {author && !isConfirming && authorBanned && !canModerateDirect && (
                           <button
                             type="button"
                             onClick={() => openReportUnbanModal(author)}
@@ -1022,22 +1279,24 @@ export const AdminView: React.FC<AdminViewProps> = ({
                           </button>
                         )}
 
-                        {author && !isConfirming && (
-                          <button
-                            type="button"
-                            onClick={() => openBanModal(author)}
-                            className={`min-h-[40px] px-3 py-2 rounded-xl border text-xs font-medium inline-flex items-center gap-1.5 transition-colors ${
-                              authorBanned
-                                ? 'border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100'
-                                : 'border-black/[0.1] text-[#0A0A0A] hover:bg-[#F5F5F7]'
-                            }`}
-                          >
-                            <Ban className="w-3.5 h-3.5" />
-                            <span>{authorBanned ? 'Banned' : 'Ban'}</span>
-                          </button>
-                        )}
+                        {author &&
+                          !isConfirming &&
+                          author.username.trim().toLowerCase() !== 'subnocte' && (
+                            <button
+                              type="button"
+                              onClick={() => openBanModal(author)}
+                              className={`min-h-[40px] px-3 py-2 rounded-xl border text-xs font-medium inline-flex items-center gap-1.5 transition-colors ${
+                                authorBanned
+                                  ? 'border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100'
+                                  : 'border-black/[0.1] text-[#0A0A0A] hover:bg-[#F5F5F7]'
+                              }`}
+                            >
+                              <Ban className="w-3.5 h-3.5" />
+                              <span>{authorBanned ? 'Banned' : 'Ban'}</span>
+                            </button>
+                          )}
 
-                        {isConfirming && isSubnocte ? (
+                        {isConfirming && canModerateDirect ? (
                           <>
                             <button
                               type="button"
@@ -1060,7 +1319,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
                           <button
                             type="button"
                             onClick={() => {
-                              if (isSubnocte) {
+                              if (canModerateDirect) {
                                 setConfirmDeleteId(photo.id);
                               } else {
                                 openReportDeleteModal(photo);
@@ -1087,7 +1346,11 @@ export const AdminView: React.FC<AdminViewProps> = ({
           ) : filteredUsers.length === 0 ? (
             <div className="py-16 text-center rounded-3xl border border-black/[0.06] bg-[#FAFAFA]">
               <p className="text-xs text-[#737373]">
-                {userFilter === 'banned' ? 'No banned users.' : 'No users found.'}
+                {userFilter === 'banned'
+                  ? 'No banned users.'
+                  : userFilter === 'mod_banned'
+                  ? 'No moderation-banned users.'
+                  : 'No users found.'}
               </p>
             </div>
           ) : (
@@ -1095,7 +1358,10 @@ export const AdminView: React.FC<AdminViewProps> = ({
               {filteredUsers.map((user) => {
                 const activeBan = isBanActive(user.banned_until);
                 const permanentBan = isPermanentBan(user.banned_until);
-                const busy = banBusyId === user.id;
+                const activeModBan = isBanActive(user.mod_banned_until);
+                const permanentModBan = isPermanentBan(user.mod_banned_until);
+                const isTargetSubnocte = user.username.trim().toLowerCase() === 'subnocte';
+                const busy = banBusyId === user.id || modBanBusyId === user.id;
 
                 return (
                   <div
@@ -1155,6 +1421,24 @@ export const AdminView: React.FC<AdminViewProps> = ({
                             )}
                           </div>
                         )}
+
+                        {activeModBan && user.mod_banned_until && (
+                          <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-amber-50 border border-amber-200 text-amber-800 text-[11px] font-medium">
+                              <ShieldOff className="w-3 h-3" />
+                              <span>
+                                {permanentModBan
+                                  ? 'Mod banned permanently'
+                                  : `Mod banned until ${formatBanExpiry(user.mod_banned_until)}`}
+                              </span>
+                            </span>
+                            {user.mod_ban_reason && (
+                              <span className="text-[11px] text-[#737373] truncate max-w-md">
+                                Reason: {user.mod_ban_reason}
+                              </span>
+                            )}
+                          </div>
+                        )}
                       </div>
                     </div>
 
@@ -1170,12 +1454,12 @@ export const AdminView: React.FC<AdminViewProps> = ({
                         </button>
                       )}
 
-                      {activeBan && (
+                      {activeBan && !isTargetSubnocte && (
                         <button
                           type="button"
                           disabled={busy}
                           onClick={() =>
-                            isSubnocte
+                            canModerateDirect
                               ? handleUnbanUser(user)
                               : openReportUnbanModal(user)
                           }
@@ -1185,22 +1469,48 @@ export const AdminView: React.FC<AdminViewProps> = ({
                           <span>
                             {busy
                               ? 'Updating...'
-                              : isSubnocte
+                              : canModerateDirect
                               ? 'Unban'
                               : 'Request Unban'}
                           </span>
                         </button>
                       )}
 
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => openBanModal(user)}
-                        className="min-h-[40px] px-3.5 py-2 rounded-xl border border-red-200 text-red-600 hover:bg-red-50 text-xs font-medium inline-flex items-center gap-1.5 transition-colors disabled:opacity-50"
-                      >
-                        <Ban className="w-3.5 h-3.5" />
-                        <span>{activeBan && isSubnocte ? 'Change Ban' : 'Ban'}</span>
-                      </button>
+                      {!isTargetSubnocte && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => openBanModal(user)}
+                          className="min-h-[40px] px-3.5 py-2 rounded-xl border border-red-200 text-red-600 hover:bg-red-50 text-xs font-medium inline-flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                        >
+                          <Ban className="w-3.5 h-3.5" />
+                          <span>{activeBan && canModerateDirect ? 'Change Ban' : 'Ban'}</span>
+                        </button>
+                      )}
+
+                      {isSubnocte && !isTargetSubnocte && activeModBan && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => handleUnbanMod(user)}
+                          className="min-h-[40px] px-3.5 py-2 rounded-xl border border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 text-xs font-medium inline-flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          <span>{modBanBusyId === user.id ? 'Updating...' : 'Unban Mod'}</span>
+                        </button>
+                      )}
+
+                      {isSubnocte && !isTargetSubnocte && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => openModBanModal(user)}
+                          className="min-h-[40px] px-3.5 py-2 rounded-xl border border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100 text-xs font-medium inline-flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                        >
+                          <ShieldOff className="w-3.5 h-3.5" />
+                          <span>{activeModBan ? 'Change Mod Ban' : 'Mod Ban'}</span>
+                        </button>
+                      )}
                     </div>
                   </div>
                 );
@@ -1392,7 +1702,7 @@ export const AdminView: React.FC<AdminViewProps> = ({
                         : 'Request User Ban'}
                     </h2>
                     <p className="text-xs text-[#737373]">
-                      Send request directly to @subnocte
+                      Send request to @subnocte, @w1nterxd &amp; @ggez
                     </p>
                   </div>
                 </div>
@@ -1572,7 +1882,159 @@ export const AdminView: React.FC<AdminViewProps> = ({
                     disabled={reportSubmitting}
                     className="min-h-[42px] px-4 py-2 rounded-xl bg-[#0A0A0A] hover:bg-black/85 text-white text-xs font-medium transition-colors disabled:opacity-50"
                   >
-                    {reportSubmitting ? 'Sending...' : 'Send to @subnocte'}
+                    {reportSubmitting ? 'Sending...' : 'Send to @subnocte, @w1nterxd & @ggez'}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        </ModalPortal>
+      )}
+
+      {modBanModalUser && isSubnocte && (
+        <ModalPortal>
+          <div
+            className="fixed inset-0 z-50 bg-black/40 backdrop-blur-sm flex items-center justify-center p-4 animate-modal-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Ban ${modBanModalUser.username} from moderating`}
+            onClick={() => {
+              if (!modBanBusyId) setModBanModalUser(null);
+            }}
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-md bg-white border border-black/[0.08] rounded-3xl p-6 shadow-2xl space-y-5 animate-modal-pop"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-2xl bg-amber-50 border border-amber-200 text-amber-800 flex items-center justify-center shrink-0">
+                    <ShieldOff className="w-4 h-4" strokeWidth={1.75} />
+                  </div>
+                  <div>
+                    <h2 className="text-lg font-semibold tracking-tight text-[#0A0A0A]">
+                      Ban from Moderating
+                    </h2>
+                    <p className="text-xs text-[#737373] mt-0.5">
+                      {modBanModalUser.name} · @{modBanModalUser.username}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setModBanModalUser(null)}
+                  disabled={Boolean(modBanBusyId)}
+                  aria-label="Close moderator ban modal"
+                  className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-full hover:bg-[#F5F5F7] transition-colors"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-3 rounded-2xl bg-[#F5F5F7] border border-black/[0.06] text-xs text-[#737373]">
+                Suspends moderation panel and /admin access only. The user can still use StartOrigin normally.
+              </div>
+
+              <form onSubmit={handleApplyModBan} className="space-y-4">
+                <div>
+                  <label className="block text-xs font-medium text-[#0A0A0A] mb-2">
+                    Suspension Period
+                  </label>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                    {BAN_PRESET_OPTIONS.map((option) => {
+                      const active = modBanPreset === option.id;
+                      return (
+                        <button
+                          key={option.id}
+                          type="button"
+                          onClick={() => setModBanPreset(option.id)}
+                          className={`min-h-[40px] px-3 py-2 rounded-xl text-xs font-medium border transition-colors ${
+                            active
+                              ? 'bg-[#0A0A0A] text-white border-[#0A0A0A]'
+                              : 'bg-[#F5F5F7] text-[#0A0A0A] border-transparent hover:bg-black/[0.08]'
+                          }`}
+                        >
+                          {option.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {modBanPreset === 'custom' && (
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="block text-xs font-medium text-[#0A0A0A] mb-1.5">
+                        Duration
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        step={1}
+                        value={modCustomValue}
+                        onChange={(e) => setModCustomValue(e.target.value)}
+                        className="w-full min-h-[42px] px-3.5 py-2 rounded-xl bg-[#F5F5F7] border border-transparent focus:bg-white focus:border-[#0A0A0A] outline-none text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-[#0A0A0A] mb-1.5">
+                        Unit
+                      </label>
+                      <select
+                        value={modCustomUnit}
+                        onChange={(e) => setModCustomUnit(e.target.value as CustomUnit)}
+                        className="w-full min-h-[42px] px-3 py-2 rounded-xl bg-[#F5F5F7] border border-transparent focus:bg-white focus:border-[#0A0A0A] outline-none text-sm"
+                      >
+                        <option value="hours">Hours</option>
+                        <option value="days">Days</option>
+                      </select>
+                    </div>
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-xs font-medium text-[#0A0A0A] mb-1.5">
+                    Reason (optional)
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={280}
+                    value={modBanReason}
+                    onChange={(e) => setModBanReason(e.target.value)}
+                    placeholder="Reason for suspending moderation privileges..."
+                    className="w-full min-h-[42px] px-3.5 py-2 rounded-xl bg-[#F5F5F7] border border-transparent focus:bg-white focus:border-[#0A0A0A] outline-none text-base md:text-sm transition-colors"
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center justify-end gap-2 pt-2">
+                  {isBanActive(modBanModalUser.mod_banned_until) && (
+                    <button
+                      type="button"
+                      disabled={Boolean(modBanBusyId)}
+                      onClick={() => handleUnbanMod(modBanModalUser)}
+                      className="min-h-[42px] px-4 py-2 rounded-xl border border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 text-xs font-medium mr-auto transition-colors disabled:opacity-50"
+                    >
+                      Unban Mod
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    disabled={Boolean(modBanBusyId)}
+                    onClick={() => setModBanModalUser(null)}
+                    className="min-h-[42px] px-4 py-2 rounded-xl bg-[#F5F5F7] hover:bg-black/[0.08] text-xs font-medium text-[#0A0A0A] transition-colors"
+                  >
+                    Cancel
+                  </button>
+
+                  <button
+                    type="submit"
+                    disabled={Boolean(modBanBusyId)}
+                    className="min-h-[42px] px-4 py-2 rounded-xl bg-[#0A0A0A] hover:bg-black/85 text-white text-xs font-medium transition-colors disabled:opacity-50"
+                  >
+                    {modBanBusyId === modBanModalUser.id
+                      ? 'Saving...'
+                      : 'Ban from Moderating'}
                   </button>
                 </div>
               </form>

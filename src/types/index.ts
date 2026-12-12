@@ -14,6 +14,8 @@ export interface Profile {
   is_verified?: boolean;
   banned_until?: string | null;
   ban_reason?: string | null;
+  mod_banned_until?: string | null;
+  mod_ban_reason?: string | null;
   created_at: string;
 }
 
@@ -127,6 +129,7 @@ export interface ModerationReport {
   resolved_by: string | null;
   resolved_at: string | null;
   created_at: string;
+  photo_restricted?: boolean;
   target_user?: Pick<
     Profile,
     | 'id'
@@ -138,6 +141,8 @@ export interface ModerationReport {
     | 'is_verified'
     | 'banned_until'
     | 'ban_reason'
+    | 'mod_banned_until'
+    | 'mod_ban_reason'
     | 'created_at'
   > | null;
   target_photo?: PhotoWithAuthor | null;

@@ -1,7 +1,9 @@
 import {
   ApiRequestLike,
   ApiResponseLike,
+  formatModBannedError,
   parseJsonBody,
+  resolveAdminActor,
   safePasswordMatch,
   signAdminToken,
 } from '../_admin.js';
@@ -9,6 +11,17 @@ import {
 export default async function handler(req: ApiRequestLike, res: ApiResponseLike) {
   if (req.method !== 'POST') {
     res.status(405).json({ error: 'Method not allowed.' });
+    return;
+  }
+
+  const actor = await resolveAdminActor(req);
+  if (actor.isModBanned) {
+    res.status(403).json({
+      error: formatModBannedError(actor),
+      modBanned: true,
+      modBannedUntil: actor.modBannedUntil,
+      modBanReason: actor.modBanReason,
+    });
     return;
   }
 

@@ -21,10 +21,14 @@ import { LandingView } from './components/LandingView';
 import { syncAndNotifyAchievements } from './lib/achievements';
 import { fetchUnreadNotificationsCount } from './lib/notifications';
 
-function isProfileBanned(profile: Profile | null): boolean {
-  if (!profile?.banned_until) return false;
-  const ts = new Date(profile.banned_until).getTime();
+function isTimestampActive(iso?: string | null): boolean {
+  if (!iso) return false;
+  const ts = new Date(iso).getTime();
   return Number.isFinite(ts) && ts > Date.now();
+}
+
+function isProfileBanned(profile: Profile | null): boolean {
+  return isTimestampActive(profile?.banned_until);
 }
 
 function isPermanentBanDate(bannedUntil: string): boolean {
@@ -305,13 +309,33 @@ function AppContent() {
   )
     .trim()
     .toLowerCase();
+  const isModBannedProfile = isTimestampActive(currentUserProfile?.mod_banned_until);
+  const isPlatformBannedProfile = isProfileBanned(currentUserProfile);
   const isSubnocteUser = Boolean(session?.user && effectiveUsername === 'subnocte');
+  const isLeadModUser = Boolean(
+    session?.user && (effectiveUsername === 'w1nterxd' || effectiveUsername === 'ggez')
+  );
+  const isReviewerUser =
+    isSubnocteUser ||
+    (isLeadModUser &&
+      Boolean(session?.user && profileCheckedUserId === session.user.id) &&
+      !isModBannedProfile &&
+      !isPlatformBannedProfile);
 
   useEffect(() => {
-    if (!isSubnocteUser) {
+    if (!isReviewerUser) {
       setSubnocteToken(null);
     }
-  }, [isSubnocteUser]);
+  }, [isReviewerUser]);
+
+  useEffect(() => {
+    if (!session?.user || !isLeadModUser) return;
+    const onFocus = () => {
+      void loadCurrentProfile(session);
+    };
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [session, isLeadModUser, loadCurrentProfile]);
 
   const requestNotificationPermission = useCallback(async (): Promise<
     NotificationPermission | 'unsupported'
@@ -386,7 +410,7 @@ function AppContent() {
   );
 
   useEffect(() => {
-    if (!isSubnocteUser) return;
+    if (!isReviewerUser) return;
 
     if (typeof window !== 'undefined' && 'Notification' in window) {
       setNotificationPermission(Notification.permission);
@@ -429,20 +453,20 @@ function AppContent() {
       supabase.removeChannel(channel);
     };
   }, [
-    isSubnocteUser,
+    isReviewerUser,
     requestNotificationPermission,
     sendReportPushNotification,
     showToast,
   ]);
 
   useEffect(() => {
-    if (!session?.user?.id || isSubnocteUser) return;
+    if (!session?.user?.id || isReviewerUser) return;
     syncAndNotifyAchievements(session.user.id, currentUserProfile, showToast).catch(
       () => {}
     );
   }, [
     session?.user?.id,
-    isSubnocteUser,
+    isReviewerUser,
     currentUserProfile?.username,
     currentUserProfile?.is_verified,
     refreshKey,
@@ -571,43 +595,12 @@ function AppContent() {
     return <div className="min-h-screen bg-white" />;
   }
 
-  if (isSubnocteUser) {
-    return (
-      <>
-        <SubnoctePanel
-          subnocteToken={subnocteToken}
-          onUnlocked={(nextToken) => setSubnocteToken(nextToken)}
-          onLock={() => setSubnocteToken(null)}
-          onSignOut={handleSignOut}
-          onOpenAdmin={() => {
-            window.history.pushState({}, '', '/admin');
-            setIsAdminRoute(true);
-          }}
-          onOpenCinema={openCinema}
-          supabaseAccessToken={session?.access_token || null}
-          notificationPermission={notificationPermission}
-          onRequestNotifications={requestNotificationPermission}
-          incomingReportSignal={incomingReportSignal}
-        />
-        <CinemaModal
-          items={cinemaState?.items || []}
-          initialIndex={cinemaState?.index || 0}
-          onClose={() => setCinemaState(null)}
-        />
-        <OfflineIndicator />
-        {toastMessage && (
-          <div
-            role="status"
-            className="fixed bottom-6 right-4 sm:right-6 z-50 px-4 py-3 rounded-2xl bg-[#0A0A0A] text-white text-xs font-medium shadow-xl"
-          >
-            {toastMessage}
-          </div>
-        )}
-      </>
-    );
-  }
-
-  if (session?.user && isProfileBanned(currentUserProfile) && currentUserProfile?.banned_until) {
+  if (
+    session?.user &&
+    !isSubnocteUser &&
+    isPlatformBannedProfile &&
+    currentUserProfile?.banned_until
+  ) {
     const bannedUntil = currentUserProfile.banned_until;
     const permanent = isPermanentBanDate(bannedUntil);
     const formattedUntil = new Date(bannedUntil).toLocaleString(undefined, {
@@ -659,6 +652,48 @@ function AppContent() {
         </div>
         <OfflineIndicator />
       </div>
+    );
+  }
+
+  if (isReviewerUser) {
+    return (
+      <>
+        <SubnoctePanel
+          subnocteToken={subnocteToken}
+          onUnlocked={(nextToken) => setSubnocteToken(nextToken)}
+          onLock={() => setSubnocteToken(null)}
+          onSignOut={handleSignOut}
+          onOpenAdmin={() => {
+            window.history.pushState({}, '', '/admin');
+            setIsAdminRoute(true);
+          }}
+          onOpenCinema={openCinema}
+          supabaseAccessToken={session?.access_token || null}
+          notificationPermission={notificationPermission}
+          onRequestNotifications={requestNotificationPermission}
+          incomingReportSignal={incomingReportSignal}
+          isSubnocte={isSubnocteUser}
+          actorUsername={effectiveUsername}
+          onModerationBanned={() => {
+            setSubnocteToken(null);
+            void loadCurrentProfile(session);
+          }}
+        />
+        <CinemaModal
+          items={cinemaState?.items || []}
+          initialIndex={cinemaState?.index || 0}
+          onClose={() => setCinemaState(null)}
+        />
+        <OfflineIndicator />
+        {toastMessage && (
+          <div
+            role="status"
+            className="fixed bottom-6 right-4 sm:right-6 z-50 px-4 py-3 rounded-2xl bg-[#0A0A0A] text-white text-xs font-medium shadow-xl"
+          >
+            {toastMessage}
+          </div>
+        )}
+      </>
     );
   }
 

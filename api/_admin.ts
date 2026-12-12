@@ -235,15 +235,56 @@ export function parseJsonBody(req: ApiRequestLike): Record<string, unknown> {
 
 export interface AdminActor {
   isSubnocte: boolean;
+  isW1nterxd: boolean;
+  isGgez: boolean;
+  isLeadMod: boolean;
+  canModerateDirect: boolean;
+  isModBanned: boolean;
+  modBannedUntil: string | null;
+  modBanReason: string;
   username: string | null;
   userId: string | null;
+}
+
+const EMPTY_ACTOR: AdminActor = {
+  isSubnocte: false,
+  isW1nterxd: false,
+  isGgez: false,
+  isLeadMod: false,
+  canModerateDirect: false,
+  isModBanned: false,
+  modBannedUntil: null,
+  modBanReason: '',
+  username: null,
+  userId: null,
+};
+
+export function isModBanActive(modBannedUntil: string | null | undefined): boolean {
+  if (!modBannedUntil) return false;
+  const ts = new Date(modBannedUntil).getTime();
+  return Number.isFinite(ts) && ts > Date.now();
+}
+
+export function formatModBannedError(actor: AdminActor): string {
+  if (!actor.modBannedUntil) {
+    return 'Your moderation access is currently suspended. You can still use StartOrigin normally.';
+  }
+  const ts = new Date(actor.modBannedUntil).getTime();
+  const isPermanent =
+    Number.isFinite(ts) && ts > Date.now() + 50 * 365 * 24 * 3600_000;
+  const base = isPermanent
+    ? 'Your moderation access has been suspended permanently. You can still use StartOrigin normally.'
+    : `Your moderation access is suspended until ${new Date(
+        actor.modBannedUntil
+      ).toLocaleString()}. You can still use StartOrigin normally.`;
+  return actor.modBanReason ? `${base} Reason: ${actor.modBanReason}` : base;
 }
 
 export async function resolveAdminActor(req: ApiRequestLike): Promise<AdminActor> {
   const rawHeader = req.headers['x-supabase-token'];
   const supabaseToken = (Array.isArray(rawHeader) ? rawHeader[0] : rawHeader)?.trim();
   if (!supabaseToken || isNonJwtSupabaseKey(supabaseToken)) {
-    return { isSubnocte: false, username: null, userId: null };
+    return { ...EMPTY_ACTOR };
   }
 
   try {
@@ -289,28 +330,69 @@ export async function resolveAdminActor(req: ApiRequestLike): Promise<AdminActor
     }
 
     if (!verifiedUser?.id) {
-      return { isSubnocte: false, username: null, userId: null };
+      return { ...EMPTY_ACTOR };
     }
 
-    const { data: profile } = await supabaseAdmin
+    let profileData: {
+      username?: string | null;
+      mod_banned_until?: string | null;
+      mod_ban_reason?: string | null;
+    } | null = null;
+
+    const fullProfileRes = await supabaseAdmin
       .from('profiles')
-      .select('username')
+      .select('username, mod_banned_until, mod_ban_reason')
       .eq('id', verifiedUser.id)
       .maybeSingle();
+
+    if (fullProfileRes.error) {
+      const fallbackRes = await supabaseAdmin
+        .from('profiles')
+        .select('username')
+        .eq('id', verifiedUser.id)
+        .maybeSingle();
+      profileData = fallbackRes.data;
+    } else {
+      profileData = fullProfileRes.data;
+    }
 
     const metaUsername =
       typeof verifiedUser.user_metadata?.username === 'string'
         ? verifiedUser.user_metadata.username
         : null;
     const username =
-      typeof profile?.username === 'string' && profile.username.trim()
-        ? profile.username
+      typeof profileData?.username === 'string' && profileData.username.trim()
+        ? profileData.username
         : metaUsername;
-    const isSubnocte = Boolean(
-      username && username.trim().toLowerCase() === 'subnocte'
-    );
-    return { isSubnocte, username, userId: verifiedUser.id };
+    const normalized = (username || '').trim().toLowerCase();
+    const isSubnocte = normalized === 'subnocte';
+    const isW1nterxd = normalized === 'w1nterxd';
+    const isGgez = normalized === 'ggez';
+    const isLeadMod = isW1nterxd || isGgez;
+    const modBannedUntil =
+      typeof profileData?.mod_banned_until === 'string'
+        ? profileData.mod_banned_until
+        : null;
+    const modBanReason =
+      typeof profileData?.mod_ban_reason === 'string'
+        ? profileData.mod_ban_reason
+        : '';
+    const isModBanned = !isSubnocte && isModBanActive(modBannedUntil);
+    const canModerateDirect = isSubnocte || (isLeadMod && !isModBanned);
+
+    return {
+      isSubnocte,
+      isW1nterxd,
+      isGgez,
+      isLeadMod,
+      canModerateDirect,
+      isModBanned,
+      modBannedUntil,
+      modBanReason,
+      username,
+      userId: verifiedUser.id,
+    };
   } catch {
-    return { isSubnocte: false, username: null, userId: null };
+    return { ...EMPTY_ACTOR };
   }
 }
